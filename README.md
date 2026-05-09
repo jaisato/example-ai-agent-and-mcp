@@ -1,0 +1,141 @@
+# example-ai-agent-a2a-mcp
+
+A minimal, production-shaped reference for building a **custom AI agent in
+Node.js** that:
+
+- exposes itself over the **A2A protocol** (Agent-to-Agent, JSON-RPC 2.0 +
+  Agent Card discovery), and
+- consumes tools from an **MCP server** (Model Context Protocol) over stdio.
+
+It is intentionally small (≈600 lines of TypeScript) so the protocol wiring is
+visible end-to-end without a framework hiding the moving parts.
+
+```
+┌────────────┐  A2A / JSON-RPC   ┌──────────────────┐  MCP / stdio   ┌──────────────┐
+│ A2A client │ ────────────────► │  Knowledge Agent │ ─────────────► │  MCP server  │
+│  (CLI)     │ ◄──────────────── │  (Claude + loop) │ ◄───────────── │  (KB tools)  │
+└────────────┘    Task / reply   └──────────────────┘   tool results └──────────────┘
+```
+
+The agent is "Knowledge Agent": it answers questions and saves notes against a
+small in-memory knowledge base hosted by the MCP server.
+
+---
+
+## Quick start
+
+```bash
+# 1. install
+npm install
+
+# 2. configure (copy and edit)
+cp .env.example .env
+# put your ANTHROPIC_API_KEY in .env
+
+# 3. boot the agent (it spawns the MCP server as a child)
+npm run agent
+
+# 4. talk to it from another shell
+npm run client -- "What is the A2A protocol?"
+npm run client -- 'Save a note titled "Runbook" with body "Restart pod-foo".'
+npm run client -- "List the notes you have."
+```
+
+End-to-end demo (boots, queries, tears down):
+
+```bash
+npm run demo
+```
+
+---
+
+## Repository layout
+
+```
+src/
+├── shared/             # protocol types + logger shared by all entrypoints
+│   ├── logger.ts
+│   └── types.ts        # A2A: Message, Task, AgentCard, JSON-RPC envelopes
+├── mcp-server/         # MCP server (stdio transport, knowledge-base tools)
+│   ├── index.ts        # registers tools and connects StdioServerTransport
+│   └── store.ts        # KnowledgeBase: tiny JSON-on-disk store
+├── agent/              # the A2A agent itself
+│   ├── index.ts        # bootstrap: env, MCP child process, HTTP server
+│   ├── server.ts       # Express + JSON-RPC routing for A2A
+│   ├── agent-card.ts   # /.well-known/agent.json
+│   ├── executor.ts     # Claude tool-use loop, MCP tools as Anthropic tools
+│   ├── mcp-client.ts   # MCP SDK client wrapper (spawns + listTools + callTool)
+│   └── task-store.ts   # in-memory task lifecycle (submitted → working → ...)
+├── client/             # CLI A2A client (fetches Agent Card, calls message/send)
+│   └── index.ts
+└── ...
+docs/
+├── architecture.md     # request lifecycle, design choices, scaling notes
+├── a2a-protocol.md     # what A2A is, what's implemented here
+└── mcp-protocol.md     # what MCP is, what's implemented here
+scripts/
+└── demo.sh             # end-to-end smoke test
+```
+
+---
+
+## How the pieces fit
+
+1. **Discovery.** The agent publishes an *Agent Card* at
+   `GET /.well-known/agent.json` describing its skills, capabilities and the
+   A2A endpoint URL. Any A2A-compatible client can read this and decide whether
+   to talk to it.
+2. **Conversation.** Clients send a JSON-RPC `message/send` request to the
+   agent. The server creates a `Task` (`submitted` → `working`) and hands the
+   text to the executor.
+3. **Tool use.** The executor calls Claude with the user message **and** the
+   list of MCP tools advertised by the MCP server. When Claude returns
+   `stop_reason: "tool_use"` the executor invokes the tool through the MCP
+   client and feeds the result back. The loop continues until Claude returns a
+   final text answer.
+4. **Reply.** The agent appends the assistant message to the task history,
+   attaches an artifact (final text + record of tool calls) and transitions the
+   task to `completed`. The Task is the JSON-RPC result.
+
+---
+
+## Why these dependencies
+
+| Concern | Library | Why |
+|---|---|---|
+| MCP client + server | [`@modelcontextprotocol/sdk`](https://www.npmjs.com/package/@modelcontextprotocol/sdk) | Official SDK, handles framing, schema, lifecycle |
+| LLM | [`@anthropic-ai/sdk`](https://www.npmjs.com/package/@anthropic-ai/sdk) | First-class tool-use API matches MCP cleanly |
+| HTTP | `express` | Boring, well-known, minimal surface for JSON-RPC |
+| Schema | `zod` | MCP SDK consumes zod schemas for tool input validation |
+| Logging | `pino` + `pino-pretty` | Structured logs without overhead |
+| Dev runtime | `tsx` | Run TypeScript directly; easier to hack on |
+
+A2A is implemented by hand (≈100 lines) because the spec is small and the
+educational value of seeing the JSON-RPC layer is the whole point.
+
+---
+
+## Production notes
+
+- **Streaming.** This example sets `capabilities.streaming = false`. To enable
+  it, implement `message/stream` (SSE) in `agent/server.ts` and set the
+  capability to `true`. Anthropic's SDK supports streaming responses; you forward
+  task status events as the loop progresses.
+- **Persistence.** `TaskStore` and the MCP `KnowledgeBase` are in-memory /
+  JSON-on-disk. Replace them with Postgres / Redis for anything real.
+- **AuthN/Z.** A2A leaves auth to the transport. Add bearer-token middleware
+  to the Express app and document the scheme in the Agent Card's
+  `securitySchemes` field (omitted here for brevity).
+- **MCP transport.** stdio is the simplest transport, ideal when the MCP
+  server runs alongside the agent. For remote MCP servers swap
+  `StdioClientTransport` for `SSEClientTransport` or `StreamableHTTPClientTransport`.
+- **Multi-agent.** Because the agent itself speaks A2A, a *second* agent can
+  consume it just like the CLI client does — that's the composability story.
+
+---
+
+## Further reading
+
+- A2A — <https://a2aproject.github.io/A2A/>
+- MCP — <https://modelcontextprotocol.io/>
+- Anthropic tool use — <https://docs.anthropic.com/en/docs/agents-and-tools/tool-use/overview>
