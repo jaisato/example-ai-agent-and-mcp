@@ -1,0 +1,10 @@
+node_modules/
+dist/
+.env
+.env.local
+*.log
+.DS_Store
+.tsbuildinfo
+
+# Local data persisted by the example MCP server
+data/
