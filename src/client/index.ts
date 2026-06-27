@@ -22,7 +22,7 @@ import type {
 async function main() {
   const args = parseArgs(argv.slice(2));
   if (!args.text) {
-    console.error("usage: client [--agent <url>] <message>");
+    console.error("usage: client [--agent <url>] [--token <token>] <message>");
     process.exit(2);
   }
   if (!isValidHttpUrl(args.agent)) {
@@ -48,9 +48,13 @@ async function main() {
     params: { message },
   };
 
+  const headers: Record<string, string> = { "content-type": "application/json" };
+  // Send the bearer token when the agent has A2A_AUTH_TOKEN enabled.
+  if (args.token) headers.authorization = `Bearer ${args.token}`;
+
   const response = await fetch(card.url, {
     method: "POST",
-    headers: { "content-type": "application/json" },
+    headers,
     body: JSON.stringify(rpc),
     signal: AbortSignal.timeout(timeoutMs),
   });
@@ -76,21 +80,26 @@ async function main() {
 
 export interface CliArgs {
   agent: string;
+  token?: string;
   text: string;
 }
 
 export function parseArgs(argv: string[]): CliArgs {
   let agent = process.env.A2A_AGENT_URL ?? "http://localhost:4000";
+  // Reuse the same env var as the server so one token in .env serves both.
+  let token = process.env.A2A_AUTH_TOKEN;
   const rest: string[] = [];
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--agent" && argv[i + 1]) {
       agent = argv[++i];
+    } else if (a === "--token" && argv[i + 1]) {
+      token = argv[++i];
     } else {
       rest.push(a);
     }
   }
-  return { agent, text: rest.join(" ").trim() };
+  return { agent, token, text: rest.join(" ").trim() };
 }
 
 async function fetchAgentCard(url: string, timeoutMs: number): Promise<AgentCard> {

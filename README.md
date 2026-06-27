@@ -147,7 +147,9 @@ educational value of seeing the JSON-RPC layer is the whole point.
   implemented but **off by default** so the example runs with zero config; flip
   them on with environment variables (see `.env.example`):
   - `A2A_AUTH_TOKEN` — require `Authorization: Bearer <token>` on the JSON-RPC
-    endpoint (discovery and `/healthz` stay public).
+    endpoint (discovery and `/healthz` stay public). The bundled CLI client sends
+    it automatically from the same env var, or via a flag:
+    `npm run client -- --token <token> "..."`.
   - `A2A_ALLOWED_ORIGINS` — comma-separated CORS allow-list.
   - `A2A_RATE_LIMIT` (+ `A2A_RATE_LIMIT_WINDOW_MS`) — per-window request cap.
   - `A2A_MAX_INPUT_CHARS` — reject oversized user messages.
