@@ -1,4 +1,4 @@
-import { randomUUID, timingSafeEqual } from "node:crypto";
+import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import express, {
   type Express,
   type Request,
@@ -123,9 +123,13 @@ export function buildServer({ card, executor, tasks, logger, security }: BuildSe
         }
         case "tasks/get": {
           const params = body.params as TasksGetParams;
-          const task = tasks.get(params?.id);
+          if (!params || typeof params.id !== "string" || params.id.trim() === "") {
+            res.json(rpcError(body.id, -32602, "params.id must be a non-empty string"));
+            return;
+          }
+          const task = tasks.get(params.id);
           if (!task) {
-            res.json(rpcError(body.id, -32001, `Task ${params?.id} not found`));
+            res.json(rpcError(body.id, -32001, `Task ${params.id} not found`));
             return;
           }
           res.json(rpcOk(body.id, task));
@@ -224,12 +228,15 @@ function makeAuthMiddleware(expected: string): RequestHandler {
   };
 }
 
-/** Constant-time string comparison that tolerates differing lengths. */
+/**
+ * Constant-time string comparison. Hashing both inputs to fixed-length digests
+ * first means the comparison length is constant regardless of input length, so
+ * it neither leaks the token length via timing nor throws on a length mismatch.
+ */
 function safeEqual(a: string, b: string): boolean {
-  const ab = Buffer.from(a);
-  const bb = Buffer.from(b);
-  if (ab.length !== bb.length) return false;
-  return timingSafeEqual(ab, bb);
+  const ah = createHash("sha256").update(a).digest();
+  const bh = createHash("sha256").update(b).digest();
+  return timingSafeEqual(ah, bh);
 }
 
 function isJsonRpc(body: unknown): body is JsonRpcRequest {

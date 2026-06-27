@@ -2,6 +2,7 @@ import "dotenv/config";
 import { randomUUID } from "node:crypto";
 import { argv } from "node:process";
 import { fileURLToPath } from "node:url";
+import { numberEnv } from "../shared/env.js";
 import type {
   AgentCard,
   JsonRpcRequest,
@@ -29,7 +30,7 @@ async function main() {
     process.exit(2);
   }
 
-  const timeoutMs = Number(process.env.A2A_CLIENT_TIMEOUT_MS || 30000);
+  const timeoutMs = numberEnv(process.env.A2A_CLIENT_TIMEOUT_MS, 30000);
 
   const card = await fetchAgentCard(args.agent, timeoutMs);
   console.error(`→ ${card.name} v${card.version} @ ${card.url}`);

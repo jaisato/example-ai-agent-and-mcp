@@ -2,6 +2,7 @@ import "dotenv/config";
 import { fileURLToPath } from "node:url";
 import { dirname, resolve } from "node:path";
 import { createLogger } from "../shared/logger.js";
+import { numberEnv } from "../shared/env.js";
 import { buildAgentCard } from "./agent-card.js";
 import { AgentExecutor } from "./executor.js";
 import { McpToolClient } from "./mcp-client.js";
@@ -27,10 +28,10 @@ async function main() {
     process.exit(1);
   }
 
-  const port = Number(process.env.A2A_PORT || 4000);
+  const port = numberEnv(process.env.A2A_PORT, 4000);
   const publicUrl = process.env.A2A_PUBLIC_URL || `http://localhost:${port}`;
   const model = process.env.ANTHROPIC_MODEL || "claude-sonnet-4-6";
-  const maxTokens = Number(process.env.ANTHROPIC_MAX_TOKENS || 1024);
+  const maxTokens = numberEnv(process.env.ANTHROPIC_MAX_TOKENS, 1024);
 
   // Spawn the MCP server alongside the agent. Same repo, stdio transport.
   // In dev we run the TypeScript source via tsx; from a compiled `dist` build
@@ -87,15 +88,15 @@ function securityFromEnv(): SecurityOptions {
       .map((o) => o.trim())
       .filter(Boolean);
   }
-  const rateMax = Number(process.env.A2A_RATE_LIMIT || 0);
+  const rateMax = numberEnv(process.env.A2A_RATE_LIMIT, 0, 0);
   if (rateMax > 0) {
     sec.rateLimit = {
-      windowMs: Number(process.env.A2A_RATE_LIMIT_WINDOW_MS || 60_000),
+      windowMs: numberEnv(process.env.A2A_RATE_LIMIT_WINDOW_MS, 60_000),
       max: rateMax,
     };
   }
-  if (process.env.A2A_MAX_INPUT_CHARS) {
-    sec.maxInputChars = Number(process.env.A2A_MAX_INPUT_CHARS);
+  if (process.env.A2A_MAX_INPUT_CHARS !== undefined) {
+    sec.maxInputChars = numberEnv(process.env.A2A_MAX_INPUT_CHARS, 8000);
   }
   return sec;
 }

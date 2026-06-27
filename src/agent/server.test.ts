@@ -107,6 +107,19 @@ describe("JSON-RPC dispatch", () => {
       .send({ jsonrpc: "2.0", id: 2, method: "tasks/get", params: { id: "missing" } });
     expect(res.body.error.code).toBe(-32001);
   });
+
+  it("returns -32602 for tasks/get with missing or empty id", async () => {
+    const { app } = makeApp();
+    const noParams = await request(app)
+      .post("/")
+      .send({ jsonrpc: "2.0", id: 3, method: "tasks/get" });
+    expect(noParams.body.error.code).toBe(-32602);
+
+    const emptyId = await request(app)
+      .post("/")
+      .send({ jsonrpc: "2.0", id: 4, method: "tasks/get", params: { id: "  " } });
+    expect(emptyId.body.error.code).toBe(-32602);
+  });
 });
 
 describe("error sanitizing", () => {
