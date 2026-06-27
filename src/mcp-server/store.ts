@@ -1,6 +1,7 @@
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { randomUUID } from "node:crypto";
+import { z } from "zod";
 
 export interface Note {
   id: string;
@@ -10,9 +11,23 @@ export interface Note {
   createdAt: string;
 }
 
-interface KbFile {
-  notes: Note[];
-}
+/** Shape persisted on disk. Validated on load so a corrupt file can't crash us. */
+const NoteSchema = z.object({
+  id: z.string(),
+  title: z.string(),
+  body: z.string(),
+  tags: z.array(z.string()).default([]),
+  createdAt: z.string(),
+});
+const KbFileSchema = z.object({ notes: z.array(NoteSchema).default([]) });
+
+/** Called when an existing knowledge-base file can't be parsed. */
+export type WarnFn = (message: string, err: unknown) => void;
+
+const defaultWarn: WarnFn = (message, err) => {
+  // stdout is reserved for the MCP JSON-RPC stream, so diagnostics go to stderr.
+  process.stderr.write(`[kb-store] ${message}: ${(err as Error)?.message ?? err}\n`);
+};
 
 /**
  * Tiny JSON-on-disk knowledge base. Real deployments would use a vector store
@@ -22,25 +37,38 @@ interface KbFile {
 export class KnowledgeBase {
   private notes: Note[] = [];
   private readonly path?: string;
+  /** Serializes disk writes so concurrent `add()` calls can't clobber each other. */
+  private writeChain: Promise<void> = Promise.resolve();
 
   private constructor(path: string | undefined, notes: Note[]) {
     this.path = path;
     this.notes = notes;
   }
 
-  static async open(path?: string): Promise<KnowledgeBase> {
+  static async open(path?: string, onWarn: WarnFn = defaultWarn): Promise<KnowledgeBase> {
     if (!path) return new KnowledgeBase(undefined, seedNotes());
+
+    let raw: string;
     try {
-      const raw = await readFile(path, "utf8");
-      const parsed = JSON.parse(raw) as KbFile;
-      return new KnowledgeBase(path, parsed.notes ?? []);
+      raw = await readFile(path, "utf8");
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+        // First boot: create the file with seed data.
         const kb = new KnowledgeBase(path, seedNotes());
         await kb.flush();
         return kb;
       }
       throw err;
+    }
+
+    try {
+      const parsed = KbFileSchema.parse(JSON.parse(raw));
+      return new KnowledgeBase(path, parsed.notes);
+    } catch (err) {
+      // Malformed JSON or schema mismatch: don't crash the server. Fall back to
+      // seed data and leave the bad file untouched until the next write.
+      onWarn(`knowledge base at ${path} is invalid; starting from seed data`, err);
+      return new KnowledgeBase(path, seedNotes());
     }
   }
 
@@ -72,11 +100,19 @@ export class KnowledgeBase {
     return note;
   }
 
-  private async flush(): Promise<void> {
-    if (!this.path) return;
-    await mkdir(dirname(this.path), { recursive: true });
-    const payload: KbFile = { notes: this.notes };
-    await writeFile(this.path, JSON.stringify(payload, null, 2), "utf8");
+  private flush(): Promise<void> {
+    if (!this.path) return Promise.resolve();
+    const path = this.path;
+    // Snapshot synchronously so each queued write reflects the notes that
+    // existed at call time (preserves ordering under concurrent adds).
+    const payload = JSON.stringify({ notes: this.notes }, null, 2);
+    const run = this.writeChain.then(async () => {
+      await mkdir(dirname(path), { recursive: true });
+      await writeFile(path, payload, "utf8");
+    });
+    // Keep the chain alive even if this particular write rejects.
+    this.writeChain = run.catch(() => {});
+    return run;
   }
 }
 

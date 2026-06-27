@@ -1,6 +1,7 @@
 import "dotenv/config";
 import { randomUUID } from "node:crypto";
 import { argv } from "node:process";
+import { fileURLToPath } from "node:url";
 import type {
   AgentCard,
   JsonRpcRequest,
@@ -23,8 +24,14 @@ async function main() {
     console.error("usage: client [--agent <url>] <message>");
     process.exit(2);
   }
+  if (!isValidHttpUrl(args.agent)) {
+    console.error(`invalid agent URL: ${args.agent}`);
+    process.exit(2);
+  }
 
-  const card = await fetchAgentCard(args.agent);
+  const timeoutMs = Number(process.env.A2A_CLIENT_TIMEOUT_MS || 30000);
+
+  const card = await fetchAgentCard(args.agent, timeoutMs);
   console.error(`→ ${card.name} v${card.version} @ ${card.url}`);
 
   const reqId = randomUUID();
@@ -44,6 +51,7 @@ async function main() {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify(rpc),
+    signal: AbortSignal.timeout(timeoutMs),
   });
   if (!response.ok) {
     console.error(`agent returned HTTP ${response.status}`);
@@ -65,12 +73,12 @@ async function main() {
   console.error(`\n[task ${task.id} state=${task.status.state}]`);
 }
 
-interface CliArgs {
+export interface CliArgs {
   agent: string;
   text: string;
 }
 
-function parseArgs(argv: string[]): CliArgs {
+export function parseArgs(argv: string[]): CliArgs {
   let agent = process.env.A2A_AGENT_URL ?? "http://localhost:4000";
   const rest: string[] = [];
   for (let i = 0; i < argv.length; i++) {
@@ -84,14 +92,27 @@ function parseArgs(argv: string[]): CliArgs {
   return { agent, text: rest.join(" ").trim() };
 }
 
-async function fetchAgentCard(url: string): Promise<AgentCard> {
+async function fetchAgentCard(url: string, timeoutMs: number): Promise<AgentCard> {
   const cardUrl = `${url.replace(/\/$/, "")}/.well-known/agent.json`;
-  const r = await fetch(cardUrl);
+  const r = await fetch(cardUrl, { signal: AbortSignal.timeout(timeoutMs) });
   if (!r.ok) throw new Error(`Failed to fetch agent card: HTTP ${r.status}`);
   return (await r.json()) as AgentCard;
 }
 
-main().catch((err) => {
-  console.error(err);
-  process.exit(1);
-});
+export function isValidHttpUrl(value: string): boolean {
+  try {
+    const u = new URL(value);
+    return u.protocol === "http:" || u.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
+// Only run when invoked directly (e.g. `tsx src/client/index.ts`), not when
+// imported by tests.
+if (argv[1] && fileURLToPath(import.meta.url) === argv[1]) {
+  main().catch((err) => {
+    console.error(err);
+    process.exit(1);
+  });
+}
