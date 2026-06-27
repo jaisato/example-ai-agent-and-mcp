@@ -23,7 +23,20 @@ function fakeMcp(overrides: Partial<McpToolClient> = {}): McpToolClient {
 }
 
 function fakeAnthropic(create: ReturnType<typeof vi.fn>): Anthropic {
-  return { messages: { create } } as unknown as Anthropic;
+  // Mirror a real-API invariant: a request whose messages carry tool_use or
+  // tool_result blocks must also define `tools`, otherwise the API returns 400.
+  const guarded = (params: { messages?: Array<{ content: unknown }>; tools?: unknown[] }) => {
+    const hasToolHistory = (params.messages ?? []).some(
+      (m) =>
+        Array.isArray(m.content) &&
+        m.content.some((b: { type?: string }) => b.type === "tool_use" || b.type === "tool_result"),
+    );
+    if (hasToolHistory && (!params.tools || params.tools.length === 0)) {
+      throw new Error("400: tool_use/tool_result present but no tools were provided");
+    }
+    return (create as unknown as (p: unknown) => unknown)(params);
+  };
+  return { messages: { create: guarded } } as unknown as Anthropic;
 }
 
 // The executor mutates the shared `messages` array by reference, so scan every
@@ -128,7 +141,9 @@ describe("AgentExecutor.run", () => {
     expect(result.toolCalls).toHaveLength(6); // MAX_TOOL_TURNS
     // 6 loop calls + 1 final call.
     expect(create).toHaveBeenCalledTimes(7);
-    // The final call withholds tools so Claude must answer.
-    expect(create.mock.calls[6][0].tools).toBeUndefined();
+    // The final call keeps the tool definitions (the API requires them while
+    // tool-use history is present) but disallows tool use so Claude must answer.
+    expect(create.mock.calls[6][0].tools).toBeDefined();
+    expect(create.mock.calls[6][0].tool_choice).toEqual({ type: "none" });
   });
 });

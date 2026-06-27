@@ -100,7 +100,9 @@ export class AgentExecutor {
     }
 
     // Tool budget exhausted. Rather than failing the task, make one more call
-    // with tools withheld so Claude must produce a final text answer.
+    // that keeps the tool definitions (the API requires them whenever the
+    // message history contains tool_use/tool_result blocks) but disallows tool
+    // use via tool_choice "none", so Claude must produce a final text answer.
     this.logger.warn(
       { turns: MAX_TOOL_TURNS },
       "tool-use budget exhausted; forcing a final answer",
@@ -109,6 +111,8 @@ export class AgentExecutor {
       model: this.model,
       max_tokens: this.maxTokens,
       system: SYSTEM_PROMPT,
+      tools,
+      tool_choice: { type: "none" },
       messages,
     });
     return { text: extractText(final.content) || "(no answer)", toolCalls };
