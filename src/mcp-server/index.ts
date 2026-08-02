@@ -28,7 +28,11 @@ async function main() {
     "kb_search",
     "Search the knowledge base for notes matching a free-text query.",
     {
-      query: z.string().min(1).describe("Free-text query, e.g. 'how does A2A discover agents'."),
+      query: z
+        .string()
+        .min(1)
+        .max(500)
+        .describe("Free-text query, e.g. 'how does A2A discover agents'."),
       limit: z.number().int().min(1).max(20).optional().describe("Max results (default 5)."),
     },
     async ({ query, limit }) => {
@@ -45,9 +49,9 @@ async function main() {
     "kb_add",
     "Add a new note to the knowledge base.",
     {
-      title: z.string().min(1),
-      body: z.string().min(1),
-      tags: z.array(z.string()).optional(),
+      title: z.string().min(1).max(200),
+      body: z.string().min(1).max(5000),
+      tags: z.array(z.string().min(1).max(50)).max(20).optional(),
     },
     async ({ title, body, tags }) => {
       const note = await kb.add({ title, body, tags });
