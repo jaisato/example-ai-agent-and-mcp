@@ -30,14 +30,22 @@ export interface ExecutorResult {
 export class AgentExecutor {
   private readonly anthropic: Anthropic;
   private readonly model: string;
+  private readonly maxTokens: number;
 
   constructor(
     private readonly mcp: McpToolClient,
     private readonly logger: Logger,
-    opts: { apiKey: string; model: string },
+    opts: {
+      apiKey: string;
+      model: string;
+      maxTokens?: number;
+      /** Inject a client (or test double); defaults to a real Anthropic client. */
+      anthropic?: Anthropic;
+    },
   ) {
-    this.anthropic = new Anthropic({ apiKey: opts.apiKey });
+    this.anthropic = opts.anthropic ?? new Anthropic({ apiKey: opts.apiKey });
     this.model = opts.model;
+    this.maxTokens = opts.maxTokens ?? 1024;
   }
 
   async run(userText: string): Promise<ExecutorResult> {
@@ -48,7 +56,7 @@ export class AgentExecutor {
     for (let turn = 0; turn < MAX_TOOL_TURNS; turn++) {
       const response = await this.anthropic.messages.create({
         model: this.model,
-        max_tokens: 1024,
+        max_tokens: this.maxTokens,
         system: SYSTEM_PROMPT,
         tools,
         messages,
@@ -91,7 +99,23 @@ export class AgentExecutor {
       messages.push({ role: "user", content: toolResults });
     }
 
-    throw new Error(`Tool-use loop exceeded ${MAX_TOOL_TURNS} turns`);
+    // Tool budget exhausted. Rather than failing the task, make one more call
+    // that keeps the tool definitions (the API requires them whenever the
+    // message history contains tool_use/tool_result blocks) but disallows tool
+    // use via tool_choice "none", so Claude must produce a final text answer.
+    this.logger.warn(
+      { turns: MAX_TOOL_TURNS },
+      "tool-use budget exhausted; forcing a final answer",
+    );
+    const final = await this.anthropic.messages.create({
+      model: this.model,
+      max_tokens: this.maxTokens,
+      system: SYSTEM_PROMPT,
+      tools,
+      tool_choice: { type: "none" },
+      messages,
+    });
+    return { text: extractText(final.content) || "(no answer)", toolCalls };
   }
 
   private async buildTools(): Promise<Tool[]> {

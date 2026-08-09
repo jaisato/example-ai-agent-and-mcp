@@ -84,7 +84,7 @@ export class McpToolClient {
   }
 }
 
-function collectText(content: unknown): string {
+export function collectText(content: unknown): string {
   if (!Array.isArray(content)) return "";
   return content
     .filter((c): c is { type: "text"; text: string } =>
@@ -94,7 +94,7 @@ function collectText(content: unknown): string {
     .join("\n");
 }
 
-function filterEnv(env: NodeJS.ProcessEnv): Record<string, string> {
+export function filterEnv(env: NodeJS.ProcessEnv): Record<string, string> {
   const out: Record<string, string> = {};
   for (const [k, v] of Object.entries(env)) if (typeof v === "string") out[k] = v;
   return out;

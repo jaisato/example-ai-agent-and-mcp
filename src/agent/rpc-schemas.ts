@@ -47,7 +47,11 @@ export const messageSendParamsSchema = z.object({
 });
 
 export const tasksGetParamsSchema = z.object({
-  id: z.string().min(1),
+  // Trimmed, not just non-empty: an id of "   " is never a key the store holds,
+  // so it belongs with the invalid params rather than with the 404-alikes.
+  id: z.string().refine((id) => id.trim() !== "", {
+    message: "params.id must be a non-empty string",
+  }),
 });
 
 export type MessageSendParamsInput = z.infer<typeof messageSendParamsSchema>;

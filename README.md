@@ -49,6 +49,24 @@ npm run demo
 
 ---
 
+## Testing & quality
+
+```bash
+npm run typecheck      # tsc --noEmit (covers source + tests)
+npm run lint           # eslint (flat config)
+npm test               # vitest unit suite
+npm run test:coverage  # vitest with a V8 coverage report
+npm run build          # emit dist/ (production code only, no tests)
+```
+
+The unit suite (`vitest`) covers the knowledge-base store (ranking, persistence,
+corrupt-file fallback), the task lifecycle, the Claude tool-use loop (via injected
+test doubles), and the A2A JSON-RPC surface (via `supertest`, including the
+flag-gated auth). CI runs typecheck → lint → tests → build on every push and PR
+(`.github/workflows/ci.yml`).
+
+---
+
 ## Repository layout
 
 ```
@@ -122,10 +140,21 @@ educational value of seeing the JSON-RPC layer is the whole point.
   capability to `true`. Anthropic's SDK supports streaming responses; you forward
   task status events as the loop progresses.
 - **Persistence.** `TaskStore` and the MCP `KnowledgeBase` are in-memory /
-  JSON-on-disk. Replace them with Postgres / Redis for anything real.
-- **AuthN/Z.** A2A leaves auth to the transport. Add bearer-token middleware
-  to the Express app and document the scheme in the Agent Card's
-  `securitySchemes` field (omitted here for brevity).
+  JSON-on-disk. Replace them with Postgres / Redis for anything real. The
+  knowledge base validates its file on load (Zod) and serializes writes, so a
+  corrupt or concurrently-written file won't crash the server.
+- **AuthN/Z, CORS, rate limiting.** A2A leaves auth to the transport. These are
+  implemented but **off by default** so the example runs with zero config; flip
+  them on with environment variables (see `.env.example`):
+  - `A2A_AUTH_TOKEN` — require `Authorization: Bearer <token>` on the JSON-RPC
+    endpoint (discovery and `/healthz` stay public). The bundled CLI client sends
+    it automatically from the same env var, or via a flag:
+    `npm run client -- --token <token> "..."`.
+  - `A2A_ALLOWED_ORIGINS` — comma-separated CORS allow-list.
+  - `A2A_RATE_LIMIT` (+ `A2A_RATE_LIMIT_WINDOW_MS`) — per-window request cap.
+  - `A2A_MAX_INPUT_CHARS` — reject oversized user messages.
+
+  Error responses to clients are generic; full details are logged server-side.
 - **MCP transport.** stdio is the simplest transport, ideal when the MCP
   server runs alongside the agent. For remote MCP servers swap
   `StdioClientTransport` for `SSEClientTransport` or `StreamableHTTPClientTransport`.

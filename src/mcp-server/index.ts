@@ -87,6 +87,16 @@ function formatNotes(notes: Note[]): string {
     .join("\n\n");
 }
 
+// stdout is reserved for the JSON-RPC stream, so all diagnostics go to stderr.
+process.on("unhandledRejection", (reason) => {
+  process.stderr.write(`[kb-mcp-server] unhandledRejection: ${String(reason)}\n`);
+  process.exit(1);
+});
+process.on("uncaughtException", (err) => {
+  process.stderr.write(`[kb-mcp-server] uncaughtException: ${(err as Error).stack ?? err}\n`);
+  process.exit(1);
+});
+
 main().catch((err) => {
   process.stderr.write(`[kb-mcp-server] fatal: ${(err as Error).stack ?? err}\n`);
   process.exit(1);
