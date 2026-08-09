@@ -31,9 +31,19 @@ const message = z.object({
 });
 
 export const messageSendParamsSchema = z.object({
-  message: message.refine((m) => m.role === "user", {
-    message: "params.message must be a user message",
-  }),
+  message: message
+    .refine((m) => m.role === "user", {
+      message: "params.message must be a user message",
+    })
+    // handleMessageSend() joins the text parts and rejects an empty result. A
+    // message carrying only data parts, or text that is blank, satisfies the
+    // shape but not that precondition, so it used to pass validation and then
+    // throw inside the handler - reported as -32603 "Internal error" and logged
+    // as a server fault, when the request was simply unusable.
+    .refine(
+      (m) => m.parts.some((part) => part.kind === "text" && part.text.trim() !== ""),
+      { message: "params.message.parts must contain at least one non-empty text part" },
+    ),
 });
 
 export const tasksGetParamsSchema = z.object({
