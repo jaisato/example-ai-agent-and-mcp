@@ -14,11 +14,15 @@ import type {
   JsonRpcRequest,
   JsonRpcResponse,
   Message,
-  MessageSendParams,
   Task,
-  TasksGetParams,
 } from "../shared/types.js";
 import type { AgentExecutor } from "./executor.js";
+import type { MessageSendParamsInput } from "./rpc-schemas.js";
+import {
+  formatIssues,
+  messageSendParamsSchema,
+  tasksGetParamsSchema,
+} from "./rpc-schemas.js";
 import type { TaskStore } from "./task-store.js";
 
 /**
@@ -111,8 +115,12 @@ export function buildServer({ card, executor, tasks, logger, security }: BuildSe
     try {
       switch (body.method) {
         case "message/send": {
-          const params = body.params as MessageSendParams;
-          const task = await handleMessageSend(params, {
+          const parsed = messageSendParamsSchema.safeParse(body.params);
+          if (!parsed.success) {
+            res.json(rpcError(body.id, -32602, `Invalid params: ${formatIssues(parsed.error)}`));
+            return;
+          }
+          const task = await handleMessageSend(parsed.data, {
             executor,
             tasks,
             logger,
@@ -122,11 +130,12 @@ export function buildServer({ card, executor, tasks, logger, security }: BuildSe
           return;
         }
         case "tasks/get": {
-          const params = body.params as TasksGetParams;
-          if (!params || typeof params.id !== "string" || params.id.trim() === "") {
-            res.json(rpcError(body.id, -32602, "params.id must be a non-empty string"));
+          const parsed = tasksGetParamsSchema.safeParse(body.params);
+          if (!parsed.success) {
+            res.json(rpcError(body.id, -32602, `Invalid params: ${formatIssues(parsed.error)}`));
             return;
           }
+          const params = parsed.data;
           const task = tasks.get(params.id);
           if (!task) {
             res.json(rpcError(body.id, -32001, `Task ${params.id} not found`));
@@ -144,7 +153,9 @@ export function buildServer({ card, executor, tasks, logger, security }: BuildSe
         res.json(rpcError(body.id, err.code, err.message));
         return;
       }
-      // Unexpected errors: log the detail, return a generic message.
+      // Unexpected errors: the message can carry provider responses, file paths
+      // or credentials from a failing upstream call, so it stays in the log and
+      // the caller gets something generic.
       logger.error({ err }, "JSON-RPC handler failed");
       res.json(rpcError(body.id, -32603, "Internal error"));
     }
@@ -154,13 +165,13 @@ export function buildServer({ card, executor, tasks, logger, security }: BuildSe
 }
 
 async function handleMessageSend(
-  params: MessageSendParams,
+  params: MessageSendParamsInput,
   ctx: { executor: AgentExecutor; tasks: TaskStore; logger: Logger; maxInputChars: number },
 ): Promise<Task> {
-  const userMessage = params?.message;
-  if (!userMessage || userMessage.role !== "user") {
-    throw new JsonRpcError(-32602, "params.message must be a user message");
-  }
+  // Shape, role and "has usable text" are all settled by the schema before the
+  // request reaches here, so this body only deals with the size budget, which
+  // is configuration rather than protocol.
+  const userMessage = params.message as Message;
   const userText = userMessage.parts
     .filter((p): p is { kind: "text"; text: string } => p.kind === "text")
     .map((p) => p.text)
