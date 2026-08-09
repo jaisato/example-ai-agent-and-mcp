@@ -1,5 +1,12 @@
-import { randomUUID } from "node:crypto";
-import express, { type Express, type Request, type Response } from "express";
+import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
+import express, {
+  type Express,
+  type Request,
+  type RequestHandler,
+  type Response,
+} from "express";
+import cors from "cors";
+import rateLimit from "express-rate-limit";
 import type { Logger } from "../shared/logger.js";
 import type {
   AgentCard,
@@ -14,24 +21,59 @@ import type {
 import type { AgentExecutor } from "./executor.js";
 import type { TaskStore } from "./task-store.js";
 
+/**
+ * Optional, production-oriented hardening for the A2A surface. Everything here
+ * is off (or permissive) by default so the example still runs with zero config;
+ * `agent/index.ts` populates it from environment variables.
+ */
+export interface SecurityOptions {
+  /** When set, the JSON-RPC endpoint requires `Authorization: Bearer <token>`. */
+  authToken?: string;
+  /** When non-empty, enables CORS restricted to these origins. */
+  allowedOrigins?: string[];
+  /** When `max > 0`, rate-limits the JSON-RPC endpoint. */
+  rateLimit?: { windowMs: number; max: number };
+  /** Reject user messages longer than this many characters (default 8000). */
+  maxInputChars?: number;
+}
+
 export interface BuildServerOpts {
   card: AgentCard;
   executor: AgentExecutor;
   tasks: TaskStore;
   logger: Logger;
+  security?: SecurityOptions;
+}
+
+/** A client-safe error: its message and code are returned to the caller verbatim. */
+class JsonRpcError extends Error {
+  constructor(
+    readonly code: number,
+    message: string,
+  ) {
+    super(message);
+  }
 }
 
 /**
  * Builds the Express app exposing the A2A surface:
- *   GET  /.well-known/agent.json   → Agent Card
- *   POST /                         → JSON-RPC 2.0 endpoint
+ *   GET  /.well-known/agent.json   → Agent Card (public)
+ *   GET  /healthz                  → health check (public)
+ *   POST /                         → JSON-RPC 2.0 endpoint (optionally secured)
  *
  * Methods implemented: `message/send`, `tasks/get`.
  */
-export function buildServer({ card, executor, tasks, logger }: BuildServerOpts): Express {
+export function buildServer({ card, executor, tasks, logger, security }: BuildServerOpts): Express {
+  const sec = security ?? {};
+  const maxInputChars = sec.maxInputChars ?? 8000;
+
   const app = express();
+  if (sec.allowedOrigins && sec.allowedOrigins.length > 0) {
+    app.use(cors({ origin: sec.allowedOrigins }));
+  }
   app.use(express.json({ limit: "1mb" }));
 
+  // Discovery + health stay public so other agents can find this one.
   app.get("/.well-known/agent.json", (_req, res) => {
     res.json(card);
   });
@@ -40,7 +82,26 @@ export function buildServer({ card, executor, tasks, logger }: BuildServerOpts):
     res.json({ status: "ok" });
   });
 
-  app.post("/", async (req: Request, res: Response) => {
+  // Optional middleware applied only to the JSON-RPC endpoint.
+  const rpcMiddleware: RequestHandler[] = [];
+  if (sec.rateLimit && sec.rateLimit.max > 0) {
+    rpcMiddleware.push(
+      rateLimit({
+        windowMs: sec.rateLimit.windowMs,
+        max: sec.rateLimit.max,
+        standardHeaders: true,
+        legacyHeaders: false,
+        handler: (_req, res) => {
+          res.status(429).json(rpcError(null, -32000, "Too many requests"));
+        },
+      }),
+    );
+  }
+  if (sec.authToken) {
+    rpcMiddleware.push(makeAuthMiddleware(sec.authToken));
+  }
+
+  app.post("/", ...rpcMiddleware, async (req: Request, res: Response) => {
     const body = req.body as JsonRpcRequest;
     if (!isJsonRpc(body)) {
       res.status(400).json(rpcError(null, -32600, "Invalid JSON-RPC request"));
@@ -51,12 +112,21 @@ export function buildServer({ card, executor, tasks, logger }: BuildServerOpts):
       switch (body.method) {
         case "message/send": {
           const params = body.params as MessageSendParams;
-          const task = await handleMessageSend(params, { executor, tasks, logger });
+          const task = await handleMessageSend(params, {
+            executor,
+            tasks,
+            logger,
+            maxInputChars,
+          });
           res.json(rpcOk(body.id, task));
           return;
         }
         case "tasks/get": {
           const params = body.params as TasksGetParams;
+          if (!params || typeof params.id !== "string" || params.id.trim() === "") {
+            res.json(rpcError(body.id, -32602, "params.id must be a non-empty string"));
+            return;
+          }
           const task = tasks.get(params.id);
           if (!task) {
             res.json(rpcError(body.id, -32001, `Task ${params.id} not found`));
@@ -69,8 +139,14 @@ export function buildServer({ card, executor, tasks, logger }: BuildServerOpts):
           res.json(rpcError(body.id, -32601, `Method not found: ${body.method}`));
       }
     } catch (err) {
+      if (err instanceof JsonRpcError) {
+        // Validation errors are safe to surface to the caller.
+        res.json(rpcError(body.id, err.code, err.message));
+        return;
+      }
+      // Unexpected errors: log the detail, return a generic message.
       logger.error({ err }, "JSON-RPC handler failed");
-      res.json(rpcError(body.id, -32603, (err as Error).message));
+      res.json(rpcError(body.id, -32603, "Internal error"));
     }
   });
 
@@ -79,18 +155,24 @@ export function buildServer({ card, executor, tasks, logger }: BuildServerOpts):
 
 async function handleMessageSend(
   params: MessageSendParams,
-  ctx: { executor: AgentExecutor; tasks: TaskStore; logger: Logger },
+  ctx: { executor: AgentExecutor; tasks: TaskStore; logger: Logger; maxInputChars: number },
 ): Promise<Task> {
-  const userMessage = params.message;
+  const userMessage = params?.message;
   if (!userMessage || userMessage.role !== "user") {
-    throw new Error("params.message must be a user message");
+    throw new JsonRpcError(-32602, "params.message must be a user message");
   }
   const userText = userMessage.parts
     .filter((p): p is { kind: "text"; text: string } => p.kind === "text")
     .map((p) => p.text)
     .join("\n")
     .trim();
-  if (!userText) throw new Error("user message has no text parts");
+  if (!userText) throw new JsonRpcError(-32602, "user message has no text parts");
+  if (userText.length > ctx.maxInputChars) {
+    throw new JsonRpcError(
+      -32602,
+      `user message exceeds the ${ctx.maxInputChars}-character limit`,
+    );
+  }
 
   const task = ctx.tasks.create({ contextId: userMessage.contextId, userMessage });
   ctx.tasks.setStatus(task.id, "working");
@@ -121,16 +203,40 @@ async function handleMessageSend(
     ctx.tasks.setArtifacts(task.id, [artifact]);
     return ctx.tasks.setStatus(task.id, "completed");
   } catch (err) {
+    // Log the real error; tell the client something generic.
     ctx.logger.error({ err, taskId: task.id }, "task failed");
     const errorMessage: Message = {
       messageId: randomUUID(),
       role: "agent",
-      parts: [{ kind: "text", text: `Agent error: ${(err as Error).message}` }],
+      parts: [{ kind: "text", text: "Agent error: the request could not be completed." }],
       taskId: task.id,
       contextId: task.contextId,
     };
     return ctx.tasks.setStatus(task.id, "failed", errorMessage);
   }
+}
+
+function makeAuthMiddleware(expected: string): RequestHandler {
+  return (req, res, next) => {
+    const header = req.headers.authorization ?? "";
+    const match = /^Bearer (.+)$/.exec(header);
+    if (!match || !safeEqual(match[1], expected)) {
+      res.status(401).json(rpcError(null, -32000, "Unauthorized"));
+      return;
+    }
+    next();
+  };
+}
+
+/**
+ * Constant-time string comparison. Hashing both inputs to fixed-length digests
+ * first means the comparison length is constant regardless of input length, so
+ * it neither leaks the token length via timing nor throws on a length mismatch.
+ */
+function safeEqual(a: string, b: string): boolean {
+  const ah = createHash("sha256").update(a).digest();
+  const bh = createHash("sha256").update(b).digest();
+  return timingSafeEqual(ah, bh);
 }
 
 function isJsonRpc(body: unknown): body is JsonRpcRequest {

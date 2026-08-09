@@ -2,14 +2,25 @@ import "dotenv/config";
 import { fileURLToPath } from "node:url";
 import { dirname, resolve } from "node:path";
 import { createLogger } from "../shared/logger.js";
+import { numberEnv } from "../shared/env.js";
 import { buildAgentCard } from "./agent-card.js";
 import { AgentExecutor } from "./executor.js";
 import { McpToolClient } from "./mcp-client.js";
-import { buildServer } from "./server.js";
+import { buildServer, type SecurityOptions } from "./server.js";
 import { TaskStore } from "./task-store.js";
 
 async function main() {
   const logger = createLogger("agent");
+
+  // Surface otherwise-silent async failures instead of exiting with code 0.
+  process.on("unhandledRejection", (reason) => {
+    logger.error({ reason }, "unhandled promise rejection");
+    process.exit(1);
+  });
+  process.on("uncaughtException", (err) => {
+    logger.error({ err }, "uncaught exception");
+    process.exit(1);
+  });
 
   const apiKey = process.env.ANTHROPIC_API_KEY;
   if (!apiKey) {
@@ -17,16 +28,20 @@ async function main() {
     process.exit(1);
   }
 
-  const port = Number(process.env.A2A_PORT || 4000);
+  const port = numberEnv(process.env.A2A_PORT, 4000);
   const publicUrl = process.env.A2A_PUBLIC_URL || `http://localhost:${port}`;
   const model = process.env.ANTHROPIC_MODEL || "claude-sonnet-4-6";
+  const maxTokens = numberEnv(process.env.ANTHROPIC_MAX_TOKENS, 1024);
 
   // Spawn the MCP server alongside the agent. Same repo, stdio transport.
+  // In dev we run the TypeScript source via tsx; from a compiled `dist` build
+  // we run the emitted .js directly so no dev tooling is needed at runtime.
   const here = dirname(fileURLToPath(import.meta.url));
-  const mcpEntry = resolve(here, "..", "mcp-server", "index.ts");
+  const compiled = import.meta.url.endsWith(".js");
+  const mcpEntry = resolve(here, "..", "mcp-server", compiled ? "index.js" : "index.ts");
   const mcp = new McpToolClient({
     command: process.execPath, // node binary running the agent
-    args: ["--import", "tsx", mcpEntry],
+    args: compiled ? [mcpEntry] : ["--import", "tsx", mcpEntry],
     logger: logger.child({ scope: "mcp-client" }),
   });
   await mcp.start();
@@ -35,11 +50,18 @@ async function main() {
   const executor = new AgentExecutor(mcp, logger.child({ scope: "executor" }), {
     apiKey,
     model,
+    maxTokens,
   });
   const tasks = new TaskStore();
   const card = buildAgentCard(publicUrl);
 
-  const app = buildServer({ card, executor, tasks, logger });
+  const app = buildServer({
+    card,
+    executor,
+    tasks,
+    logger,
+    security: securityFromEnv(),
+  });
   const server = app.listen(port, () => {
     logger.info(
       { port, publicUrl, model, agentCard: `${publicUrl}/.well-known/agent.json` },
@@ -49,12 +71,34 @@ async function main() {
 
   const shutdown = async (signal: string) => {
     logger.info({ signal }, "shutting down");
-    server.close();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
     await mcp.stop().catch(() => {});
     process.exit(0);
   };
   process.on("SIGINT", () => void shutdown("SIGINT"));
   process.on("SIGTERM", () => void shutdown("SIGTERM"));
+}
+
+/** Build the optional security config from environment variables (all off by default). */
+function securityFromEnv(): SecurityOptions {
+  const sec: SecurityOptions = {};
+  if (process.env.A2A_AUTH_TOKEN) sec.authToken = process.env.A2A_AUTH_TOKEN;
+  if (process.env.A2A_ALLOWED_ORIGINS) {
+    sec.allowedOrigins = process.env.A2A_ALLOWED_ORIGINS.split(",")
+      .map((o) => o.trim())
+      .filter(Boolean);
+  }
+  const rateMax = numberEnv(process.env.A2A_RATE_LIMIT, 0, 0);
+  if (rateMax > 0) {
+    sec.rateLimit = {
+      windowMs: numberEnv(process.env.A2A_RATE_LIMIT_WINDOW_MS, 60_000),
+      max: rateMax,
+    };
+  }
+  if (process.env.A2A_MAX_INPUT_CHARS !== undefined) {
+    sec.maxInputChars = numberEnv(process.env.A2A_MAX_INPUT_CHARS, 8000);
+  }
+  return sec;
 }
 
 main().catch((err) => {
