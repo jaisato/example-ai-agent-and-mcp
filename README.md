@@ -164,10 +164,18 @@ educational value of seeing the JSON-RPC layer is the whole point.
     `1000`, `0` for unbounded).
   - `A2A_TASK_TTL_MS` — how long a task stays retrievable via `tasks/get`
     (default `3600000`, `0` to disable expiry).
+  - `A2A_ACTIVE_TASK_GRACE_MS` — how long a task that has not finished yet is
+    exempt from eviction (default `3600000`, `0` to remove the exemption).
 
-  A task being worked on is never evicted mid-flight: only reads and inserts
-  apply the policy. A production deployment would move this to Redis or a
-  database, where retention is the store's problem rather than the process's.
+  A task that is still executing is never evicted: `handleMessageSend` writes
+  the result back by id once the executor returns, and removing the task in
+  between makes that write — and the error path that would report it — throw, so
+  the caller gets an internal error instead of the answer. That exemption is
+  bounded by `A2A_ACTIVE_TASK_GRACE_MS`, because `executor.run()` has no timeout
+  of its own: without a bound, a hung upstream call would keep a task in
+  `working` for ever and reintroduce the leak. A production deployment would move
+  this to Redis or a database, where retention is the store's problem rather than
+  the process's.
 - **MCP transport.** stdio is the simplest transport, ideal when the MCP
   server runs alongside the agent. For remote MCP servers swap
   `StdioClientTransport` for `SSEClientTransport` or `StreamableHTTPClientTransport`.

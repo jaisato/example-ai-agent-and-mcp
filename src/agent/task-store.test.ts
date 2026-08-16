@@ -65,14 +65,21 @@ describe("TaskStore lifecycle", () => {
 describe("TaskStore retention", () => {
   it("evicts the oldest task once maxTasks is exceeded", () => {
     const store = new TaskStore({ maxTasks: 3 });
-    const first = store.create({ userMessage: userMessage() });
-    const second = store.create({ userMessage: userMessage() });
-    store.create({ userMessage: userMessage() });
+    // Finished tasks: only these are eligible for eviction, which is what the
+    // real flow produces - handleMessageSend always drives a task to
+    // completed or failed before returning.
+    const finish = (t: { id: string }) => {
+      store.setStatus(t.id, "completed");
+      return t;
+    };
+    const first = finish(store.create({ userMessage: userMessage() }));
+    const second = finish(store.create({ userMessage: userMessage() }));
+    finish(store.create({ userMessage: userMessage() }));
     expect(store.size).toBe(3);
     expect(store.get(first.id)).toBeDefined();
 
     // The fourth insert pushes the first one out.
-    const fourth = store.create({ userMessage: userMessage() });
+    const fourth = finish(store.create({ userMessage: userMessage() }));
     expect(store.size).toBe(3);
     expect(store.get(first.id)).toBeUndefined();
     expect(store.get(second.id)).toBeDefined();
@@ -83,6 +90,7 @@ describe("TaskStore retention", () => {
     let clockValue = 1_000;
     const store = new TaskStore({ ttlMs: 500, clock: () => clockValue });
     const task = store.create({ userMessage: userMessage() });
+    store.setStatus(task.id, "completed");
     expect(store.get(task.id)).toBeDefined();
 
     clockValue += 501;
@@ -94,7 +102,8 @@ describe("TaskStore retention", () => {
     const store = new TaskStore({ ttlMs: 100, clock: () => clockValue });
     for (let i = 0; i < 10; i++) {
       clockValue += 1_000;
-      store.create({ userMessage: userMessage() });
+      const t = store.create({ userMessage: userMessage() });
+      store.setStatus(t.id, "completed");
     }
     // Each insert is a full ttl apart, so only the newest survives.
     expect(store.size).toBe(1);
@@ -112,6 +121,82 @@ describe("TaskStore retention", () => {
     expect(() => store.appendMessage(task.id, userMessage("done"))).not.toThrow();
   });
 
+  /**
+   * The eviction sweeps used to run regardless of task state. A request whose
+   * executor outlived the TTL had its task swept away by a later message/send;
+   * when the executor returned, appendMessage threw "Unknown task", and the
+   * setStatus in the catch block threw again, so the caller got an internal
+   * error instead of the answer that had already been computed.
+   */
+  it("does not let the ttl sweep remove a task that is still working", () => {
+    let clockValue = 0;
+    const store = new TaskStore({ ttlMs: 100, clock: () => clockValue });
+    const inFlight = store.create({ userMessage: userMessage() });
+    store.setStatus(inFlight.id, "working");
+
+    clockValue += 1_000;
+    // A later request triggers the sweep while the first is still running.
+    store.create({ userMessage: userMessage() });
+
+    expect(store.get(inFlight.id)).toBeDefined();
+    expect(() => store.appendMessage(inFlight.id, userMessage("answer"))).not.toThrow();
+    expect(() => store.setStatus(inFlight.id, "completed")).not.toThrow();
+  });
+
+  it("does not let the size cap evict a task that is still working", () => {
+    const store = new TaskStore({ maxTasks: 2, ttlMs: 0 });
+    const inFlight = store.create({ userMessage: userMessage() });
+    store.setStatus(inFlight.id, "working");
+
+    const finished = store.create({ userMessage: userMessage() });
+    store.setStatus(finished.id, "completed");
+
+    // Pushes past the cap: the finished task is the one that must go.
+    store.create({ userMessage: userMessage() });
+
+    expect(store.get(inFlight.id)).toBeDefined();
+    expect(store.get(finished.id)).toBeUndefined();
+  });
+
+  it("exceeds the cap rather than evicting when every task is still working", () => {
+    const store = new TaskStore({ maxTasks: 1, ttlMs: 0 });
+    const first = store.create({ userMessage: userMessage() });
+    store.setStatus(first.id, "working");
+    const second = store.create({ userMessage: userMessage() });
+    store.setStatus(second.id, "working");
+
+    // Both are in flight, so neither may be dropped: overshooting the bound is
+    // preferable to breaking a live request.
+    expect(store.size).toBe(2);
+    expect(store.get(first.id)).toBeDefined();
+    expect(store.get(second.id)).toBeDefined();
+  });
+
+  it("keeps returning a working task from get() after the ttl has passed", () => {
+    let clockValue = 0;
+    const store = new TaskStore({ ttlMs: 100, clock: () => clockValue });
+    const task = store.create({ userMessage: userMessage() });
+    store.setStatus(task.id, "working");
+
+    clockValue += 1_000;
+    // Polling tasks/get must not delete the task the executor is still using.
+    expect(store.get(task.id)?.status.state).toBe("working");
+  });
+
+  it("expires a task once it finishes, even if it was protected while working", () => {
+    let clockValue = 0;
+    const store = new TaskStore({ ttlMs: 100, clock: () => clockValue });
+    const task = store.create({ userMessage: userMessage() });
+    store.setStatus(task.id, "working");
+
+    clockValue += 1_000;
+    expect(store.get(task.id)).toBeDefined();
+
+    store.setStatus(task.id, "completed");
+    // Now terminal and past its ttl, so retention reclaims it.
+    expect(store.get(task.id)).toBeUndefined();
+  });
+
   it("treats maxTasks 0 as unbounded rather than evicting everything", () => {
     const store = new TaskStore({ maxTasks: 0, ttlMs: 0 });
     const first = store.create({ userMessage: userMessage() });
@@ -124,8 +209,41 @@ describe("TaskStore retention", () => {
     let clockValue = 0;
     const store = new TaskStore({ ttlMs: 0, clock: () => clockValue });
     const task = store.create({ userMessage: userMessage() });
+    store.setStatus(task.id, "completed");
     clockValue += 10_000_000;
     expect(store.get(task.id)).toBeDefined();
+  });
+
+  /**
+   * The exemption for in-flight tasks is bounded. executor.run() has no timeout,
+   * so without this a hung upstream call would keep a task in `working` for
+   * ever and pin its memory - reintroducing the leak by another route.
+   */
+  it("stops protecting an unfinished task once the grace period is over", () => {
+    let clockValue = 0;
+    const store = new TaskStore({ ttlMs: 100, activeGraceMs: 1_000, clock: () => clockValue });
+    const stuck = store.create({ userMessage: userMessage() });
+    store.setStatus(stuck.id, "working");
+
+    clockValue += 500;
+    expect(store.get(stuck.id)).toBeDefined();
+
+    // Past the grace period the task is treated as abandoned.
+    clockValue += 1_000;
+    expect(store.get(stuck.id)).toBeUndefined();
+  });
+
+  it("lets the size cap evict a stuck task once its grace period is over", () => {
+    let clockValue = 0;
+    const store = new TaskStore({ maxTasks: 1, ttlMs: 0, activeGraceMs: 1_000, clock: () => clockValue });
+    const stuck = store.create({ userMessage: userMessage() });
+    store.setStatus(stuck.id, "working");
+
+    clockValue += 5_000;
+    store.create({ userMessage: userMessage() });
+
+    expect(store.size).toBe(1);
+    expect(store.get(stuck.id)).toBeUndefined();
   });
 });
 
