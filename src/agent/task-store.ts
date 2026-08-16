@@ -99,17 +99,7 @@ export class TaskStore {
     this.tasks.set(id, task);
     this.createdAt.set(id, this.clock());
 
-    while (this.maxTasks > 0 && this.tasks.size > this.maxTasks) {
-      const victim = this.oldestEvictable();
-
-      // Everything retained is still executing. Going over the cap is the
-      // lesser problem: dropping a live task makes its request fail with an
-      // internal error instead of returning the answer it has already computed.
-      // The overshoot is bounded by how many requests can be in flight at once.
-      if (victim === undefined) break;
-
-      this.delete(victim);
-    }
+    this.enforceSizeCap();
 
     return task;
   }
@@ -133,6 +123,17 @@ export class TaskStore {
   setStatus(id: string, state: TaskState, statusMessage?: Message): Task {
     const task = this.expect(id);
     task.status = { state, timestamp: now(), message: statusMessage };
+
+    // Reaching a terminal state is the moment a task becomes evictable, so the
+    // cap is re-applied here as well as on insert. Otherwise a burst of
+    // concurrent requests that overshot the cap while every task was in flight
+    // stayed overshot until the next `create()` — and if traffic stopped, for
+    // good, leaving the map as large as peak concurrency with nothing to
+    // reclaim it.
+    if (!ACTIVE_STATES.has(state)) {
+      this.enforceSizeCap();
+    }
+
     return task;
   }
 
@@ -163,6 +164,23 @@ export class TaskStore {
     const t = this.tasks.get(id);
     if (!t) throw new Error(`Unknown task ${id}`);
     return t;
+  }
+
+  /**
+   * Drops the oldest evictable tasks until the store is back inside `maxTasks`.
+   *
+   * Stops early when everything retained is still executing: going over the cap
+   * is the lesser problem, because dropping a live task makes its request fail
+   * with an internal error instead of returning the answer it has already
+   * computed. The overshoot is bounded by how many requests can be in flight at
+   * once, and is reclaimed as those tasks finish.
+   */
+  private enforceSizeCap(): void {
+    while (this.maxTasks > 0 && this.tasks.size > this.maxTasks) {
+      const victim = this.oldestEvictable();
+      if (victim === undefined) break;
+      this.delete(victim);
+    }
   }
 
   /**

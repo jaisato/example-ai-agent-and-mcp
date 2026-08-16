@@ -172,6 +172,40 @@ describe("TaskStore retention", () => {
     expect(store.get(second.id)).toBeDefined();
   });
 
+  /**
+   * The cap used to be applied only on insert, so a burst that overshot it
+   * while every task was in flight stayed overshot once those tasks finished —
+   * and if no further request arrived, permanently.
+   */
+  it("reclaims the overshoot as the active tasks finish", () => {
+    const store = new TaskStore({ maxTasks: 1, ttlMs: 0 });
+    const first = store.create({ userMessage: userMessage() });
+    store.setStatus(first.id, "working");
+    const second = store.create({ userMessage: userMessage() });
+    store.setStatus(second.id, "working");
+    expect(store.size).toBe(2);
+
+    // No new task is created; finishing the work is what reclaims the space.
+    store.setStatus(first.id, "completed");
+    store.setStatus(second.id, "completed");
+
+    expect(store.size).toBe(1);
+  });
+
+  it("still returns the finished task even when completing it evicts it", () => {
+    const store = new TaskStore({ maxTasks: 1, ttlMs: 0 });
+    const first = store.create({ userMessage: userMessage() });
+    store.setStatus(first.id, "working");
+    const second = store.create({ userMessage: userMessage() });
+    store.setStatus(second.id, "working");
+
+    // handleMessageSend returns whatever setStatus hands back, so the caller
+    // must still get its task object even if retention just dropped it.
+    const completed = store.setStatus(first.id, "completed");
+    expect(completed.id).toBe(first.id);
+    expect(completed.status.state).toBe("completed");
+  });
+
   it("keeps returning a working task from get() after the ttl has passed", () => {
     let clockValue = 0;
     const store = new TaskStore({ ttlMs: 100, clock: () => clockValue });

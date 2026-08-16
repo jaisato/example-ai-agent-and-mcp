@@ -173,7 +173,10 @@ educational value of seeing the JSON-RPC layer is the whole point.
   the caller gets an internal error instead of the answer. That exemption is
   bounded by `A2A_ACTIVE_TASK_GRACE_MS`, because `executor.run()` has no timeout
   of its own: without a bound, a hung upstream call would keep a task in
-  `working` for ever and reintroduce the leak. A production deployment would move
+  `working` for ever and reintroduce the leak. When concurrent requests push the
+  store past `A2A_MAX_TASKS` while all of them are in flight, the cap is exceeded
+  rather than a live task dropped, and the excess is reclaimed as those tasks
+  reach a terminal state. A production deployment would move
   this to Redis or a database, where retention is the store's problem rather than
   the process's.
 - **MCP transport.** stdio is the simplest transport, ideal when the MCP
