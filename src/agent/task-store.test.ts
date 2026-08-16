@@ -231,6 +231,27 @@ describe("TaskStore retention", () => {
     expect(store.get(task.id)).toBeUndefined();
   });
 
+  it("treats the ttl boundary the same on both expiry paths", () => {
+    let clockValue = 1_000;
+    const store = new TaskStore({ ttlMs: 500, clock: () => clockValue });
+    const task = store.create({ userMessage: userMessage() });
+    store.setStatus(task.id, "completed");
+
+    // Exactly at the ttl: `age > ttlMs` is false, so it is not expired yet.
+    clockValue += 500;
+    expect(store.get(task.id)).toBeDefined();
+
+    // A concurrent create() runs the sweep. It must reach the same verdict —
+    // otherwise whether the task is still readable depends on whether another
+    // request happened to arrive.
+    store.create({ userMessage: userMessage() });
+    expect(store.get(task.id)).toBeDefined();
+
+    // One tick past the ttl, both paths agree it is gone.
+    clockValue += 1;
+    expect(store.get(task.id)).toBeUndefined();
+  });
+
   it("treats maxTasks 0 as unbounded rather than evicting everything", () => {
     const store = new TaskStore({ maxTasks: 0, ttlMs: 0 });
     const first = store.create({ userMessage: userMessage() });

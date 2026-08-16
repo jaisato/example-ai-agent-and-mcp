@@ -227,7 +227,11 @@ export class TaskStore {
     if (this.ttlMs <= 0) return;
     const cutoff = this.clock() - this.ttlMs;
     for (const [id, created] of this.createdAt) {
-      if (created > cutoff) break;
+      // `>=`, to match isExpired()'s `age > ttlMs`. With `>` a task whose age
+      // was exactly ttlMs survived a `get()` but was deleted by this sweep, so
+      // whether it was still readable at the boundary depended on whether
+      // another request happened to arrive.
+      if (created >= cutoff) break;
       const task = this.tasks.get(id);
       if (task && this.isProtected(id, task)) continue;
       this.delete(id);
