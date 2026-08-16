@@ -155,6 +155,30 @@ educational value of seeing the JSON-RPC layer is the whole point.
   - `A2A_MAX_INPUT_CHARS` — reject oversized user messages.
 
   Error responses to clients are generic; full details are logged server-side.
+- **Bounded task retention.** `TaskStore` keeps tasks in memory, and each one
+  holds its full message history plus the artifacts — the model answer and every
+  tool result. Retaining them indefinitely is a leak on any long-lived process
+  and a cheap way to exhaust the heap on an exposed one, so tasks expire and the
+  oldest are dropped:
+  - `A2A_MAX_TASKS` — tasks retained before the oldest is evicted (default
+    `1000`, `0` for unbounded).
+  - `A2A_TASK_TTL_MS` — how long a task stays retrievable via `tasks/get`
+    (default `3600000`, `0` to disable expiry).
+  - `A2A_ACTIVE_TASK_GRACE_MS` — how long a task that has not finished yet is
+    exempt from eviction (default `3600000`, `0` to remove the exemption).
+
+  A task that is still executing is never evicted: `handleMessageSend` writes
+  the result back by id once the executor returns, and removing the task in
+  between makes that write — and the error path that would report it — throw, so
+  the caller gets an internal error instead of the answer. That exemption is
+  bounded by `A2A_ACTIVE_TASK_GRACE_MS`, because `executor.run()` has no timeout
+  of its own: without a bound, a hung upstream call would keep a task in
+  `working` for ever and reintroduce the leak. When concurrent requests push the
+  store past `A2A_MAX_TASKS` while all of them are in flight, the cap is exceeded
+  rather than a live task dropped, and the excess is reclaimed as those tasks
+  reach a terminal state. A production deployment would move
+  this to Redis or a database, where retention is the store's problem rather than
+  the process's.
 - **MCP transport.** stdio is the simplest transport, ideal when the MCP
   server runs alongside the agent. For remote MCP servers swap
   `StdioClientTransport` for `SSEClientTransport` or `StreamableHTTPClientTransport`.

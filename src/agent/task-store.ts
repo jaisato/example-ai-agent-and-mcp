@@ -2,13 +2,99 @@ import { randomUUID } from "node:crypto";
 import type { Artifact, Message, Task, TaskState } from "../shared/types.js";
 
 /**
+ * States in which a task is still being processed by an in-flight request.
+ *
+ * `handleMessageSend` creates a task, awaits the executor, and then writes the
+ * result back by id; if retention removed it in between, that write throws
+ * `Unknown task` — and so does the `setStatus` in the catch block that tries to
+ * record the failure, so the second throw escapes and the caller receives an
+ * internal error instead of the answer that had already been computed. Tasks in
+ * these states are therefore exempt from eviction.
+ */
+const ACTIVE_STATES: ReadonlySet<TaskState> = new Set<TaskState>(["submitted", "working"]);
+
+/**
+ * How long an unfinished task keeps that exemption.
+ *
+ * The exemption cannot be open-ended. `executor.run()` has no timeout of its
+ * own, so a hung upstream call leaves a task in `working` forever; if that state
+ * blocked eviction indefinitely, anyone able to make requests hang could pin
+ * unbounded memory — the exact failure this store exists to prevent, reached by
+ * a different route. Past this age an unfinished task is treated as abandoned
+ * and becomes evictable like any other.
+ *
+ * Eviction is lazy: it runs on `create()`, on a terminal `setStatus()` and on
+ * `get()`, never on a timer. So the bound is "at most max(ttlMs, activeGraceMs)
+ * worth of tasks as of the last store operation", not a wall-clock guarantee —
+ * an idle process holds whatever it held when the last request finished, until
+ * the next one arrives. That residue is at most peak concurrency, and every
+ * task in it belongs to an HTTP request that is itself still open and holding
+ * more memory than the task record; a sweep timer would not release that. A
+ * store that must reclaim while idle wants the Redis/database backing the
+ * README already recommends, where expiry is the store's job.
+ */
+const DEFAULT_ACTIVE_GRACE_MS = 60 * 60 * 1000; // 1 hour
+
+/** Tasks kept before the oldest is dropped. */
+const DEFAULT_MAX_TASKS = 1000;
+/** How long a task stays retrievable via `tasks/get`, in milliseconds. */
+const DEFAULT_TTL_MS = 60 * 60 * 1000; // 1 hour
+
+export interface TaskStoreOptions {
+  /**
+   * Maximum number of tasks retained; oldest are evicted first. Default 1000.
+   * `0` disables the cap — matching `ttlMs`, and avoiding the reading where a
+   * cap of zero would evict every task the instant it was created.
+   */
+  maxTasks?: number;
+  /** Age after which a task is dropped, in ms. Default 1 hour. `0` disables. */
+  ttlMs?: number;
+  /**
+   * How long an unfinished task is exempt from eviction, in ms. Default 1 hour.
+   * `0` removes the exemption entirely. See DEFAULT_ACTIVE_GRACE_MS.
+   */
+  activeGraceMs?: number;
+  /** Injectable clock, for tests. Defaults to `Date.now`. */
+  clock?: () => number;
+}
+
+/**
  * In-memory task store. Real deployments would back this with Redis or a
  * database so that long-running tasks survive restarts and can be resumed.
+ *
+ * Retention is bounded. The map previously only ever grew: every `message/send`
+ * inserted a task and nothing removed it, so an agent left running accumulated
+ * every task it had ever served — each holding its full message history and
+ * artifacts, which include the whole model answer and every tool result. That is
+ * a memory leak on any long-lived process, and a cheap way for a caller to
+ * exhaust the heap on an exposed one. Tasks now expire after `ttlMs` and the
+ * oldest are dropped once `maxTasks` is reached.
+ *
+ * Neither rule removes a task that is still being executed, so retention
+ * reclaims finished work without breaking in-flight requests. That exemption is
+ * itself bounded by `activeGraceMs`, so a task that never reaches a terminal
+ * state cannot pin memory for ever — see ACTIVE_STATES and
+ * DEFAULT_ACTIVE_GRACE_MS.
  */
 export class TaskStore {
   private readonly tasks = new Map<string, Task>();
+  /** Insertion time per task id, used for TTL expiry. */
+  private readonly createdAt = new Map<string, number>();
+  private readonly maxTasks: number;
+  private readonly ttlMs: number;
+  private readonly activeGraceMs: number;
+  private readonly clock: () => number;
+
+  constructor(opts: TaskStoreOptions = {}) {
+    this.maxTasks = opts.maxTasks ?? DEFAULT_MAX_TASKS;
+    this.ttlMs = opts.ttlMs ?? DEFAULT_TTL_MS;
+    this.activeGraceMs = opts.activeGraceMs ?? DEFAULT_ACTIVE_GRACE_MS;
+    this.clock = opts.clock ?? Date.now;
+  }
 
   create(opts: { contextId?: string; userMessage: Message }): Task {
+    this.evictExpired();
+
     const id = randomUUID();
     const contextId = opts.contextId ?? randomUUID();
     const task: Task = {
@@ -20,16 +106,43 @@ export class TaskStore {
       artifacts: [],
     };
     this.tasks.set(id, task);
+    this.createdAt.set(id, this.clock());
+
+    this.enforceSizeCap();
+
     return task;
   }
 
   get(id: string): Task | undefined {
-    return this.tasks.get(id);
+    const task = this.tasks.get(id);
+    if (!task) return undefined;
+
+    // An expired task is dropped on read — unless it is still executing, in
+    // which case polling `tasks/get` past the TTL would delete the task out
+    // from under the request that is still working on it. A caller asking about
+    // a running task should be told it is running, not that it never existed.
+    if (this.isExpired(id) && !this.isProtected(id, task)) {
+      this.delete(id);
+      return undefined;
+    }
+
+    return task;
   }
 
   setStatus(id: string, state: TaskState, statusMessage?: Message): Task {
     const task = this.expect(id);
     task.status = { state, timestamp: now(), message: statusMessage };
+
+    // Reaching a terminal state is the moment a task becomes evictable, so the
+    // cap is re-applied here as well as on insert. Otherwise a burst of
+    // concurrent requests that overshot the cap while every task was in flight
+    // stayed overshot until the next `create()` — and if traffic stopped, for
+    // good, leaving the map as large as peak concurrency with nothing to
+    // reclaim it.
+    if (!ACTIVE_STATES.has(state)) {
+      this.enforceSizeCap();
+    }
+
     return task;
   }
 
@@ -45,11 +158,101 @@ export class TaskStore {
     return task;
   }
 
+  /** Number of tasks currently retained. Exposed for tests and metrics. */
+  get size(): number {
+    return this.tasks.size;
+  }
+
+  /**
+   * Mutations deliberately ignore the TTL: a task being worked on right now must
+   * not vanish mid-flight just because it outlived the retention window. The
+   * eviction paths protect active tasks too, so this should never be reachable
+   * for one — it stays as a guard rather than a load-bearing rule.
+   */
   private expect(id: string): Task {
     const t = this.tasks.get(id);
     if (!t) throw new Error(`Unknown task ${id}`);
     return t;
   }
+
+  /**
+   * Drops the oldest evictable tasks until the store is back inside `maxTasks`.
+   *
+   * Stops early when everything retained is still executing: going over the cap
+   * is the lesser problem, because dropping a live task makes its request fail
+   * with an internal error instead of returning the answer it has already
+   * computed. The overshoot is bounded by how many requests can be in flight at
+   * once, and is reclaimed as those tasks finish.
+   */
+  private enforceSizeCap(): void {
+    while (this.maxTasks > 0 && this.tasks.size > this.maxTasks) {
+      const victim = this.oldestEvictable();
+      if (victim === undefined) break;
+      this.delete(victim);
+    }
+  }
+
+  /**
+   * Whether a task must survive eviction: it is still being executed, and has
+   * not yet outlived the grace period that bounds that exemption.
+   */
+  private isProtected(id: string, task: Task): boolean {
+    if (!isActive(task)) return false;
+    if (this.activeGraceMs <= 0) return false;
+
+    const created = this.createdAt.get(id);
+    if (created === undefined) return false;
+
+    return this.clock() - created <= this.activeGraceMs;
+  }
+
+  private isExpired(id: string): boolean {
+    if (this.ttlMs <= 0) return false;
+    const created = this.createdAt.get(id);
+    if (created === undefined) return false;
+    return this.clock() - created > this.ttlMs;
+  }
+
+  private delete(id: string): void {
+    this.tasks.delete(id);
+    this.createdAt.delete(id);
+  }
+
+  /**
+   * Drops everything past its TTL, except tasks still being executed.
+   * Insertion order means the scan can stop at the first task still inside the
+   * window, so this stays O(evicted) rather than O(retained) on the common path.
+   */
+  private evictExpired(): void {
+    if (this.ttlMs <= 0) return;
+    const cutoff = this.clock() - this.ttlMs;
+    for (const [id, created] of this.createdAt) {
+      // `>=`, to match isExpired()'s `age > ttlMs`. With `>` a task whose age
+      // was exactly ttlMs survived a `get()` but was deleted by this sweep, so
+      // whether it was still readable at the boundary depended on whether
+      // another request happened to arrive.
+      if (created >= cutoff) break;
+      const task = this.tasks.get(id);
+      if (task && this.isProtected(id, task)) continue;
+      this.delete(id);
+    }
+  }
+
+  /**
+   * The oldest task that is not currently being executed, or undefined when
+   * every retained task is still in flight. Insertion order makes the first
+   * match the oldest.
+   */
+  private oldestEvictable(): string | undefined {
+    for (const [id, task] of this.tasks) {
+      if (!this.isProtected(id, task)) return id;
+    }
+    return undefined;
+  }
+}
+
+function isActive(task: Task): boolean {
+  return ACTIVE_STATES.has(task.status.state);
 }
 
 function now(): string {
