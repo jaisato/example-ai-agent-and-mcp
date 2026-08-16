@@ -52,7 +52,12 @@ async function main() {
     model,
     maxTokens,
   });
-  const tasks = new TaskStore();
+  // Retention is bounded so a long-running agent does not accumulate every task
+  // it has ever served. `0` on either knob disables that half of the policy.
+  const tasks = new TaskStore({
+    maxTasks: numberEnv(process.env.A2A_MAX_TASKS, 1000, 0),
+    ttlMs: numberEnv(process.env.A2A_TASK_TTL_MS, 60 * 60 * 1000, 0),
+  });
   const card = buildAgentCard(publicUrl);
 
   const app = buildServer({

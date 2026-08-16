@@ -155,6 +155,19 @@ educational value of seeing the JSON-RPC layer is the whole point.
   - `A2A_MAX_INPUT_CHARS` — reject oversized user messages.
 
   Error responses to clients are generic; full details are logged server-side.
+- **Bounded task retention.** `TaskStore` keeps tasks in memory, and each one
+  holds its full message history plus the artifacts — the model answer and every
+  tool result. Retaining them indefinitely is a leak on any long-lived process
+  and a cheap way to exhaust the heap on an exposed one, so tasks expire and the
+  oldest are dropped:
+  - `A2A_MAX_TASKS` — tasks retained before the oldest is evicted (default
+    `1000`, `0` for unbounded).
+  - `A2A_TASK_TTL_MS` — how long a task stays retrievable via `tasks/get`
+    (default `3600000`, `0` to disable expiry).
+
+  A task being worked on is never evicted mid-flight: only reads and inserts
+  apply the policy. A production deployment would move this to Redis or a
+  database, where retention is the store's problem rather than the process's.
 - **MCP transport.** stdio is the simplest transport, ideal when the MCP
   server runs alongside the agent. For remote MCP servers swap
   `StdioClientTransport` for `SSEClientTransport` or `StreamableHTTPClientTransport`.
