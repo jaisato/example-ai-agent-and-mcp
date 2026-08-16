@@ -21,8 +21,17 @@ const ACTIVE_STATES: ReadonlySet<TaskState> = new Set<TaskState>(["submitted", "
  * blocked eviction indefinitely, anyone able to make requests hang could pin
  * unbounded memory — the exact failure this store exists to prevent, reached by
  * a different route. Past this age an unfinished task is treated as abandoned
- * and becomes evictable, which bounds retention at roughly
- * max(ttlMs, activeGraceMs) for every task regardless of state.
+ * and becomes evictable like any other.
+ *
+ * Eviction is lazy: it runs on `create()`, on a terminal `setStatus()` and on
+ * `get()`, never on a timer. So the bound is "at most max(ttlMs, activeGraceMs)
+ * worth of tasks as of the last store operation", not a wall-clock guarantee —
+ * an idle process holds whatever it held when the last request finished, until
+ * the next one arrives. That residue is at most peak concurrency, and every
+ * task in it belongs to an HTTP request that is itself still open and holding
+ * more memory than the task record; a sweep timer would not release that. A
+ * store that must reclaim while idle wants the Redis/database backing the
+ * README already recommends, where expiry is the store's job.
  */
 const DEFAULT_ACTIVE_GRACE_MS = 60 * 60 * 1000; // 1 hour
 
