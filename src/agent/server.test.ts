@@ -13,10 +13,12 @@ const noopLogger = {
   error: vi.fn(),
 } as unknown as Logger;
 
-function makeApp(opts: {
-  run?: () => Promise<ExecutorResult>;
-  security?: SecurityOptions;
-} = {}) {
+function makeApp(
+  opts: {
+    run?: () => Promise<ExecutorResult>;
+    security?: SecurityOptions;
+  } = {},
+) {
   const executor = {
     run: vi.fn(opts.run ?? (async () => ({ text: "answer", toolCalls: [] }))),
   } as unknown as AgentExecutor;
@@ -159,5 +161,40 @@ describe("bearer auth (flag-gated)", () => {
     const { app } = makeApp({ security: { authToken: "s3cret" } });
     const res = await request(app).get("/.well-known/agent.json");
     expect(res.status).toBe(200);
+  });
+});
+
+describe("malformed bodies", () => {
+  it("answers a JSON-RPC parse error instead of Express's HTML page", async () => {
+    // Before the error handler existed this fell through to Express's default
+    // one, which returns HTML - and, whenever NODE_ENV is not "production",
+    // includes the stack trace in it.
+    const { app } = makeApp();
+    const res = await request(app)
+      .post("/")
+      .set("Content-Type", "application/json")
+      .send("{not json");
+
+    expect(res.status).toBe(400);
+    expect(res.body.error.code).toBe(-32700);
+    expect(res.text).not.toContain("SyntaxError");
+  });
+
+  it("answers -32600 for a body over the size limit", async () => {
+    const { app } = makeApp();
+    const res = await request(app)
+      .post("/")
+      .set("Content-Type", "application/json")
+      .send(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "message/send",
+          pad: "x".repeat(1_200_000),
+        }),
+      );
+
+    expect(res.status).toBe(413);
+    expect(res.body.error.code).toBe(-32600);
   });
 });

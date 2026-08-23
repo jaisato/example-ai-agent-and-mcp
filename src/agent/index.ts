@@ -30,7 +30,7 @@ async function main() {
 
   const port = numberEnv(process.env.A2A_PORT, 4000);
   const publicUrl = process.env.A2A_PUBLIC_URL || `http://localhost:${port}`;
-  const model = process.env.ANTHROPIC_MODEL || "claude-sonnet-4-6";
+  const model = process.env.ANTHROPIC_MODEL || "claude-sonnet-5";
   const maxTokens = numberEnv(process.env.ANTHROPIC_MAX_TOKENS, 1024);
 
   // Spawn the MCP server alongside the agent. Same repo, stdio transport.

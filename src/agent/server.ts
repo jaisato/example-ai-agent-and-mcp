@@ -1,5 +1,6 @@
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import express, {
+  type ErrorRequestHandler,
   type Express,
   type Request,
   type RequestHandler,
@@ -18,11 +19,7 @@ import type {
 } from "../shared/types.js";
 import type { AgentExecutor } from "./executor.js";
 import type { MessageSendParamsInput } from "./rpc-schemas.js";
-import {
-  formatIssues,
-  messageSendParamsSchema,
-  tasksGetParamsSchema,
-} from "./rpc-schemas.js";
+import { formatIssues, messageSendParamsSchema, tasksGetParamsSchema } from "./rpc-schemas.js";
 import type { TaskStore } from "./task-store.js";
 
 /**
@@ -161,7 +158,45 @@ export function buildServer({ card, executor, tasks, logger, security }: BuildSe
     }
   });
 
+  // Errors raised before any route runs - a body express.json() could not parse,
+  // or one over the 1mb limit - never reached the handler above. Express's
+  // default handler then answered them, which means an HTML page instead of the
+  // JSON-RPC envelope every client here expects, carrying err.stack whenever
+  // NODE_ENV is not "production".
+  app.use(jsonRpcErrorHandler(logger));
+
   return app;
+}
+
+/**
+ * Turns body-parser (and any other pre-route) failure into a JSON-RPC error
+ * object. Four arguments, including the unused `next`: that arity is how Express
+ * recognises an error handler.
+ */
+function jsonRpcErrorHandler(logger: Logger): ErrorRequestHandler {
+  return (err: unknown, _req, res, next) => {
+    if (res.headersSent) {
+      next(err);
+      return;
+    }
+
+    const type = (err as { type?: string }).type;
+
+    if (type === "entity.too.large") {
+      res.status(413).json(rpcError(null, -32600, "Request body too large"));
+      return;
+    }
+
+    // body-parser tags a malformed JSON body as entity.parse.failed; the
+    // JSON-RPC code for that is -32700.
+    if (type === "entity.parse.failed" || err instanceof SyntaxError) {
+      res.status(400).json(rpcError(null, -32700, "Parse error"));
+      return;
+    }
+
+    logger.error({ err }, "unhandled request error");
+    res.status(500).json(rpcError(null, -32603, "Internal error"));
+  };
 }
 
 async function handleMessageSend(
@@ -179,10 +214,7 @@ async function handleMessageSend(
     .trim();
   if (!userText) throw new JsonRpcError(-32602, "user message has no text parts");
   if (userText.length > ctx.maxInputChars) {
-    throw new JsonRpcError(
-      -32602,
-      `user message exceeds the ${ctx.maxInputChars}-character limit`,
-    );
+    throw new JsonRpcError(-32602, `user message exceeds the ${ctx.maxInputChars}-character limit`);
   }
 
   const task = ctx.tasks.create({ contextId: userMessage.contextId, userMessage });
