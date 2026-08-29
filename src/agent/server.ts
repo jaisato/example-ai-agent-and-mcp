@@ -72,7 +72,11 @@ export function buildServer({ card, executor, tasks, logger, security }: BuildSe
   if (sec.allowedOrigins && sec.allowedOrigins.length > 0) {
     app.use(cors({ origin: sec.allowedOrigins }));
   }
-  app.use(express.json({ limit: "1mb" }));
+  // strict:false so a top-level primitive - `null`, a bare string - parses
+  // instead of being rejected by body-parser. It is well-formed JSON, so the
+  // answer owed is -32600 (not a Request object) rather than -32700 (unparseable),
+  // and only isJsonRpc below can tell the difference.
+  app.use(express.json({ limit: "1mb", strict: false }));
 
   // Discovery + health stay public so other agents can find this one.
   app.get("/.well-known/agent.json", (_req, res) => {
@@ -180,7 +184,11 @@ function jsonRpcErrorHandler(logger: Logger): ErrorRequestHandler {
       return;
     }
 
-    const type = (err as { type?: string }).type;
+    const { type, status, statusCode } = err as {
+      type?: string;
+      status?: number;
+      statusCode?: number;
+    };
 
     if (type === "entity.too.large") {
       res.status(413).json(rpcError(null, -32600, "Request body too large"));
@@ -188,9 +196,20 @@ function jsonRpcErrorHandler(logger: Logger): ErrorRequestHandler {
     }
 
     // body-parser tags a malformed JSON body as entity.parse.failed; the
-    // JSON-RPC code for that is -32700.
+    // JSON-RPC code for that is -32700. With strict parsing off, this is only
+    // ever JSON that genuinely does not parse.
     if (type === "entity.parse.failed" || err instanceof SyntaxError) {
       res.status(400).json(rpcError(null, -32700, "Parse error"));
+      return;
+    }
+
+    // Everything else body-parser rejects - an unsupported charset or content
+    // encoding (415), an aborted or mis-declared request - is the caller's
+    // input, not a fault here. Keep the status it chose and answer -32600
+    // instead of logging a server error the server did not have.
+    const clientStatus = status ?? statusCode;
+    if (typeof clientStatus === "number" && clientStatus >= 400 && clientStatus < 500) {
+      res.status(clientStatus).json(rpcError(null, -32600, "Invalid Request"));
       return;
     }
 

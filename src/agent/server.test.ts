@@ -197,4 +197,28 @@ describe("malformed bodies", () => {
     expect(res.status).toBe(413);
     expect(res.body.error.code).toBe(-32600);
   });
+
+  it("answers -32600, not -32700, for valid JSON that is not a Request object", async () => {
+    // `null` is well-formed JSON. -32700 "Parse error" is for JSON that could
+    // not be parsed at all; a value that parses but is not a Request object is
+    // -32600 "Invalid Request".
+    const { app } = makeApp();
+    const res = await request(app).post("/").set("Content-Type", "application/json").send("null");
+
+    expect(res.status).toBe(400);
+    expect(res.body.error.code).toBe(-32600);
+  });
+
+  it("keeps body-parser's own 4xx status rather than reporting a server error", async () => {
+    // An unsupported charset is the caller's mistake. Answering 500 would both
+    // mislabel it and log it as though this server had failed.
+    const { app } = makeApp();
+    const res = await request(app)
+      .post("/")
+      .set("Content-Type", "application/json; charset=utf-32")
+      .send("{}");
+
+    expect(res.status).toBe(415);
+    expect(res.body.error.code).toBe(-32600);
+  });
 });
