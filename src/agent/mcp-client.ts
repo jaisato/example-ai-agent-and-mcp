@@ -27,7 +27,7 @@ export class McpToolClient {
     this.transport = new StdioClientTransport({
       command: this.opts.command,
       args: this.opts.args,
-      env: filterEnv(process.env),
+      env: childEnv(process.env),
       stderr: "pipe",
     });
     this.client = new Client(
@@ -94,8 +94,56 @@ export function collectText(content: unknown): string {
     .join("\n");
 }
 
-export function filterEnv(env: NodeJS.ProcessEnv): Record<string, string> {
+/**
+ * Variables the knowledge-base server actually reads, plus the ones the OS
+ * needs to start a Node process at all.
+ *
+ * `MCP_KB_PATH` selects the note store, `LOG_LEVEL` and `NODE_ENV` configure
+ * the shared logger. The rest is what `process.execPath` needs to resolve
+ * modules and a home directory (`SystemRoot` and `COMSPEC` are the Windows
+ * equivalents; child processes fail to spawn there without them).
+ */
+const CHILD_ENV_ALLOWLIST: readonly string[] = [
+  "MCP_KB_PATH",
+  "LOG_LEVEL",
+  "NODE_ENV",
+  "NODE_PATH",
+  "PATH",
+  "HOME",
+  "TMPDIR",
+  "TEMP",
+  "TMP",
+  "LANG",
+  "LC_ALL",
+  "SystemRoot",
+  "COMSPEC",
+];
+
+/**
+ * Builds the environment for the spawned MCP server.
+ *
+ * This used to forward the agent's entire environment, which handed the child
+ * every secret the parent holds - `ANTHROPIC_API_KEY` and `A2A_AUTH_TOKEN`
+ * among them - even though the knowledge-base server reads neither. That is
+ * worth avoiding on its own (a bug or a malicious dependency in the child can
+ * read `process.env` and exfiltrate the model credentials over the network it
+ * already has), and more so because this file is the template a reader copies
+ * when pointing the agent at a third-party MCP server, where the child is not
+ * code they wrote at all.
+ *
+ * An allowlist rather than a denylist of secret-looking names: a denylist has
+ * to be updated every time a new credential is introduced, and the failure mode
+ * of forgetting is silent leakage. Here, forgetting a variable makes the child
+ * visibly misbehave instead.
+ */
+export function childEnv(
+  env: NodeJS.ProcessEnv,
+  allowlist: readonly string[] = CHILD_ENV_ALLOWLIST,
+): Record<string, string> {
   const out: Record<string, string> = {};
-  for (const [k, v] of Object.entries(env)) if (typeof v === "string") out[k] = v;
+  for (const key of allowlist) {
+    const value = env[key];
+    if (typeof value === "string") out[key] = value;
+  }
   return out;
 }
