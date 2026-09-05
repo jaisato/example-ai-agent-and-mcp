@@ -177,6 +177,31 @@ describe("runClient", () => {
     expect(err.some((l) => /not sent to a different origin/.test(l))).toBe(true);
   });
 
+  it("prints the status message of a task that failed", async () => {
+    // A failed task has no agent reply in its history; the reason lives in
+    // status.message. Printing "(no answer)" there hid it from the user.
+    const failed = completedTask("unused", {
+      status: {
+        state: "failed",
+        timestamp: "2024-01-01T00:00:00.000Z",
+        message: {
+          messageId: "s",
+          role: "agent",
+          parts: [{ kind: "text", text: "Agent error: the request timed out." }],
+        },
+      },
+      history: [{ messageId: "u", role: "user", parts: [{ kind: "text", text: "q" }] }],
+    });
+    const { fetchFn } = fakeFetch({ rpcBody: { jsonrpc: "2.0", id: "1", result: failed } });
+    const { deps, out, err } = io(fetchFn);
+
+    const code = await runClient(["hello"], deps);
+
+    expect(code).toBe(0);
+    expect(out).toEqual(["Agent error: the request timed out."]);
+    expect(err.at(-1)).toMatch(/state=failed/);
+  });
+
   it("flags a truncated answer in the status line", async () => {
     const task = completedTask("partial", {
       artifacts: [

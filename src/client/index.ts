@@ -156,12 +156,18 @@ async function fetchAgentCard(
   return card;
 }
 
+/**
+ * The agent's reply: the last agent message in the history, or - for a task
+ * that failed or was canceled, which carries no reply - the status message
+ * that explains why.
+ */
 function answerText(task: Task): string {
   const lastAgentMsg = [...task.history].reverse().find((m) => m.role === "agent");
-  return (
-    lastAgentMsg?.parts.find((p): p is { kind: "text"; text: string } => p.kind === "text")?.text ??
-    "(no answer)"
-  );
+  return textOf(lastAgentMsg) ?? textOf(task.status.message) ?? "(no answer)";
+}
+
+function textOf(message: Message | undefined): string | undefined {
+  return message?.parts.find((p): p is { kind: "text"; text: string } => p.kind === "text")?.text;
 }
 
 /** The server flags an answer cut short by the model's output limit in the artifact. */
