@@ -56,12 +56,31 @@ export interface AgentSkill {
   examples?: string[];
 }
 
+export interface AgentProvider {
+  organization: string;
+  url: string;
+}
+
+/** The subset of A2A security schemes this agent can advertise (OpenAPI-shaped). */
+export interface HttpSecurityScheme {
+  type: "http";
+  scheme: string;
+  bearerFormat?: string;
+  description?: string;
+}
+
+export type SecurityScheme = HttpSecurityScheme;
+
 export interface AgentCard {
   name: string;
   description: string;
   url: string;
   version: string;
   protocolVersion: string;
+  /** Transport the `url` speaks; this agent only offers JSON-RPC over HTTP. */
+  preferredTransport?: string;
+  provider?: AgentProvider;
+  documentationUrl?: string;
   capabilities: {
     streaming: boolean;
     pushNotifications: boolean;
@@ -69,6 +88,10 @@ export interface AgentCard {
   defaultInputModes: string[];
   defaultOutputModes: string[];
   skills: AgentSkill[];
+  /** Declared only when the endpoint actually requires authentication. */
+  securitySchemes?: Record<string, SecurityScheme>;
+  /** Which of the schemes a request must satisfy (any entry suffices). */
+  security?: Record<string, string[]>[];
 }
 
 // JSON-RPC 2.0 envelopes -----------------------------------------------------

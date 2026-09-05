@@ -1,13 +1,27 @@
 import type { AgentCard } from "../shared/types.js";
 
-export function buildAgentCard(publicUrl: string): AgentCard {
-  return {
+const REPO_URL = "https://github.com/jaisato/example-ai-agent-and-mcp";
+
+export interface AgentCardOptions {
+  /**
+   * Advertise that `POST /` requires a bearer token. Clients read
+   * `securitySchemes`/`security` to know they must authenticate before they
+   * get a 401 - the card is the contract, not the error.
+   */
+  authRequired?: boolean;
+}
+
+export function buildAgentCard(publicUrl: string, opts: AgentCardOptions = {}): AgentCard {
+  const card: AgentCard = {
     name: "Knowledge Agent",
     description:
       "An example A2A agent backed by Claude that answers questions and curates notes against an MCP-hosted knowledge base.",
     url: publicUrl,
     version: "0.1.0",
     protocolVersion: "0.2.0",
+    preferredTransport: "JSONRPC",
+    provider: { organization: "example-ai-agent-a2a-mcp", url: REPO_URL },
+    documentationUrl: `${REPO_URL}#readme`,
     capabilities: {
       streaming: false,
       pushNotifications: false,
@@ -32,4 +46,17 @@ export function buildAgentCard(publicUrl: string): AgentCard {
       },
     ],
   };
+
+  if (opts.authRequired) {
+    card.securitySchemes = {
+      bearer: {
+        type: "http",
+        scheme: "bearer",
+        description: "Static bearer token, configured on the agent with A2A_AUTH_TOKEN.",
+      },
+    };
+    card.security = [{ bearer: [] }];
+  }
+
+  return card;
 }

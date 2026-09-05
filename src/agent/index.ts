@@ -2,7 +2,7 @@ import "dotenv/config";
 import { fileURLToPath } from "node:url";
 import { dirname, resolve } from "node:path";
 import { createLogger } from "../shared/logger.js";
-import { numberEnv } from "../shared/env.js";
+import { numberEnv, trustProxyEnv } from "../shared/env.js";
 import { buildAgentCard } from "./agent-card.js";
 import {
   AgentExecutor,
@@ -11,7 +11,13 @@ import {
   DEFAULT_RUN_TIMEOUT_MS,
 } from "./executor.js";
 import { McpToolClient } from "./mcp-client.js";
-import { buildServer, type SecurityOptions } from "./server.js";
+import {
+  buildServer,
+  DEFAULT_MAX_BATCH,
+  DEFAULT_MAX_INPUT_CHARS,
+  DEFAULT_MAX_PARTS,
+  type SecurityOptions,
+} from "./server.js";
 import { TaskStore } from "./task-store.js";
 
 async function main() {
@@ -71,14 +77,18 @@ async function main() {
     // unfinished task is never evicted.
     activeGraceMs: numberEnv(process.env.A2A_ACTIVE_TASK_GRACE_MS, 60 * 60 * 1000, 0),
   });
-  const card = buildAgentCard(publicUrl);
+  const security = securityFromEnv();
+  const card = buildAgentCard(publicUrl, { authRequired: Boolean(security.authToken) });
 
   const app = buildServer({
     card,
     executor,
     tasks,
     logger,
-    security: securityFromEnv(),
+    security,
+    // The MCP child is the one dependency a request cannot do without.
+    readiness: () =>
+      mcp.isHealthy() ? { ready: true } : { ready: false, reason: "MCP server not connected" },
   });
   const server = app.listen(port, () => {
     logger.info(
@@ -106,16 +116,18 @@ function securityFromEnv(): SecurityOptions {
       .map((o) => o.trim())
       .filter(Boolean);
   }
-  const rateMax = numberEnv(process.env.A2A_RATE_LIMIT, 0, 0);
-  if (rateMax > 0) {
+  const rateLimit = numberEnv(process.env.A2A_RATE_LIMIT, 0, 0);
+  if (rateLimit > 0) {
     sec.rateLimit = {
       windowMs: numberEnv(process.env.A2A_RATE_LIMIT_WINDOW_MS, 60_000),
-      max: rateMax,
+      limit: rateLimit,
     };
   }
-  if (process.env.A2A_MAX_INPUT_CHARS !== undefined) {
-    sec.maxInputChars = numberEnv(process.env.A2A_MAX_INPUT_CHARS, 8000);
-  }
+  sec.maxInputChars = numberEnv(process.env.A2A_MAX_INPUT_CHARS, DEFAULT_MAX_INPUT_CHARS);
+  sec.maxParts = numberEnv(process.env.A2A_MAX_PARTS, DEFAULT_MAX_PARTS);
+  sec.maxBatch = numberEnv(process.env.A2A_MAX_BATCH, DEFAULT_MAX_BATCH);
+  const trustProxy = trustProxyEnv(process.env.A2A_TRUST_PROXY);
+  if (trustProxy !== undefined) sec.trustProxy = trustProxy;
   return sec;
 }
 
