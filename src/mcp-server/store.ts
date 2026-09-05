@@ -1,4 +1,4 @@
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
@@ -29,15 +29,28 @@ const defaultWarn: WarnFn = (message, err) => {
   process.stderr.write(`[kb-store] ${message}: ${(err as Error)?.message ?? err}\n`);
 };
 
+export interface KnowledgeBaseOptions {
+  onWarn?: WarnFn;
+}
+
 /**
  * Tiny JSON-on-disk knowledge base. Real deployments would use a vector store
  * or a database — this is intentionally simple so the example stays focused
  * on the A2A + MCP wiring.
+ *
+ * Durability rules, small as the store is:
+ *   - a write goes to a temp file in the same directory and is renamed over
+ *     the store, so a crash mid-write leaves the previous contents intact
+ *     rather than a truncated file that fails validation on the next boot;
+ *   - a note joins the in-memory list only after its write succeeded, so what
+ *     `list()` and `search()` return is never more than what disk holds;
+ *   - a file that fails validation is moved aside, never overwritten, and the
+ *     warning names the backup so its notes can be recovered.
  */
 export class KnowledgeBase {
   private notes: Note[] = [];
   private readonly path?: string;
-  /** Serializes disk writes so concurrent `add()` calls can't clobber each other. */
+  /** Serializes adds so concurrent writers see, and persist, each other's notes. */
   private writeChain: Promise<void> = Promise.resolve();
 
   private constructor(path: string | undefined, notes: Note[]) {
@@ -45,7 +58,8 @@ export class KnowledgeBase {
     this.notes = notes;
   }
 
-  static async open(path?: string, onWarn: WarnFn = defaultWarn): Promise<KnowledgeBase> {
+  static async open(path?: string, options: KnowledgeBaseOptions = {}): Promise<KnowledgeBase> {
+    const onWarn = options.onWarn ?? defaultWarn;
     if (!path) return new KnowledgeBase(undefined, seedNotes());
 
     let raw: string;
@@ -65,10 +79,19 @@ export class KnowledgeBase {
       const parsed = KbFileSchema.parse(JSON.parse(raw));
       return new KnowledgeBase(path, parsed.notes);
     } catch (err) {
-      // Malformed JSON or schema mismatch: don't crash the server. Fall back to
-      // seed data and leave the bad file untouched until the next write.
-      onWarn(`knowledge base at ${path} is invalid; starting from seed data`, err);
-      return new KnowledgeBase(path, seedNotes());
+      // Malformed JSON or schema mismatch: don't crash the server, but don't
+      // write seed data over whatever the file still holds either. Move it
+      // aside (rename fails loudly if that is impossible - better than
+      // silently losing notes), start from seed, and say where the backup is.
+      const backup = `${path}.corrupt-${new Date().toISOString().replace(/[:.]/g, "-")}`;
+      await rename(path, backup);
+      onWarn(
+        `knowledge base at ${path} is invalid; moved it to ${backup} and starting from seed data`,
+        err,
+      );
+      const kb = new KnowledgeBase(path, seedNotes());
+      await kb.flush();
+      return kb;
     }
   }
 
@@ -87,34 +110,52 @@ export class KnowledgeBase {
     return scored.map((s) => s.note);
   }
 
-  async add(input: { title: string; body: string; tags?: string[] }): Promise<Note> {
-    const note: Note = {
-      id: randomUUID(),
-      title: input.title,
-      body: input.body,
-      tags: input.tags ?? [],
-      createdAt: new Date().toISOString(),
-    };
-    this.notes.push(note);
-    await this.flush();
-    return note;
+  /**
+   * Appends a note. Resolves once it is on disk; rejects - with the in-memory
+   * list unchanged - if the write fails. Adds are serialized so each one is
+   * validated against, and written on top of, the notes committed before it.
+   */
+  add(input: { title: string; body: string; tags?: string[] }): Promise<Note> {
+    const run = this.writeChain.then(async () => {
+      const note: Note = {
+        id: randomUUID(),
+        title: input.title,
+        body: input.body,
+        tags: input.tags ?? [],
+        createdAt: new Date().toISOString(),
+      };
+      const next = [...this.notes, note];
+      await this.writeAtomic(next);
+      this.notes = next;
+      return note;
+    });
+    // Keep the chain alive even if this particular write rejects.
+    this.writeChain = run.then(noop, noop);
+    return run;
   }
 
   private flush(): Promise<void> {
-    if (!this.path) return Promise.resolve();
+    return this.writeAtomic(this.notes);
+  }
+
+  /** Writes `notes` to a temp file beside the store and renames it into place. */
+  private async writeAtomic(notes: readonly Note[]): Promise<void> {
+    if (!this.path) return;
     const path = this.path;
-    // Snapshot synchronously so each queued write reflects the notes that
-    // existed at call time (preserves ordering under concurrent adds).
-    const payload = JSON.stringify({ notes: this.notes }, null, 2);
-    const run = this.writeChain.then(async () => {
-      await mkdir(dirname(path), { recursive: true });
-      await writeFile(path, payload, "utf8");
-    });
-    // Keep the chain alive even if this particular write rejects.
-    this.writeChain = run.catch(() => {});
-    return run;
+    const payload = JSON.stringify({ notes }, null, 2);
+    await mkdir(dirname(path), { recursive: true });
+    const tmp = `${path}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
+    try {
+      await writeFile(tmp, payload, "utf8");
+      await rename(tmp, path);
+    } catch (err) {
+      await rm(tmp, { force: true }).catch(noop);
+      throw err;
+    }
   }
 }
+
+function noop(): void {}
 
 function score(note: Note, q: string): number {
   const haystack = `${note.title}\n${note.body}\n${note.tags.join(" ")}`.toLowerCase();

@@ -1,15 +1,28 @@
 import { describe, it, expect, vi } from "vitest";
 import type Anthropic from "@anthropic-ai/sdk";
-import { AgentExecutor } from "./executor.js";
+import {
+  AgentExecutor,
+  DEFAULT_MAX_RETRIES,
+  DEFAULT_MAX_TOKENS,
+  DEFAULT_REQUEST_TIMEOUT_MS,
+  ExecutorAbortedError,
+  type ExecutorOptions,
+} from "./executor.js";
 import type { McpToolClient, McpToolDescriptor } from "./mcp-client.js";
 import type { Logger } from "../shared/logger.js";
 
-const noopLogger = {
-  debug: vi.fn(),
-  info: vi.fn(),
-  warn: vi.fn(),
-  error: vi.fn(),
-} as unknown as Logger;
+type MockLogger = Logger & {
+  debug: ReturnType<typeof vi.fn>;
+  info: ReturnType<typeof vi.fn>;
+  warn: ReturnType<typeof vi.fn>;
+  error: ReturnType<typeof vi.fn>;
+};
+
+function makeLogger(): MockLogger {
+  return { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() } as unknown as MockLogger;
+}
+
+const noopLogger = makeLogger();
 
 function fakeMcp(overrides: Partial<McpToolClient> = {}): McpToolClient {
   const tools: McpToolDescriptor[] = [
@@ -25,7 +38,10 @@ function fakeMcp(overrides: Partial<McpToolClient> = {}): McpToolClient {
 function fakeAnthropic(create: ReturnType<typeof vi.fn>): Anthropic {
   // Mirror a real-API invariant: a request whose messages carry tool_use or
   // tool_result blocks must also define `tools`, otherwise the API returns 400.
-  const guarded = (params: { messages?: Array<{ content: unknown }>; tools?: unknown[] }) => {
+  const guarded = (
+    params: { messages?: Array<{ content: unknown }>; tools?: unknown[] },
+    options?: unknown,
+  ) => {
     const hasToolHistory = (params.messages ?? []).some(
       (m) =>
         Array.isArray(m.content) &&
@@ -34,7 +50,7 @@ function fakeAnthropic(create: ReturnType<typeof vi.fn>): Anthropic {
     if (hasToolHistory && (!params.tools || params.tools.length === 0)) {
       throw new Error("400: tool_use/tool_result present but no tools were provided");
     }
-    return (create as unknown as (p: unknown) => unknown)(params);
+    return (create as unknown as (p: unknown, o?: unknown) => unknown)(params, options);
   };
   return { messages: { create: guarded } } as unknown as Anthropic;
 }
@@ -55,11 +71,36 @@ function paramsOfCall(create: ReturnType<typeof vi.fn>, n: number) {
   return call[0];
 }
 
-function buildExecutor(create: ReturnType<typeof vi.fn>, mcp = fakeMcp()) {
-  return new AgentExecutor(mcp, noopLogger, {
+/** The request options (second argument) recorded for the n-th call. */
+function optionsOfCall(create: ReturnType<typeof vi.fn>, n: number): { signal?: AbortSignal } {
+  const call = create.mock.calls[n];
+  if (!call) throw new Error(`messages.create was not called ${n + 1} times`);
+  return call[1] ?? {};
+}
+
+/** A model call that hangs until the request signal aborts it, like the SDK does. */
+function hangingCreate() {
+  return vi.fn(
+    (_params: unknown, options: { signal: AbortSignal }) =>
+      new Promise((_resolve, reject) => {
+        options.signal.addEventListener("abort", () => reject(new Error("Request was aborted.")), {
+          once: true,
+        });
+      }),
+  );
+}
+
+function buildExecutor(
+  create: ReturnType<typeof vi.fn>,
+  mcp = fakeMcp(),
+  opts: Partial<ExecutorOptions> = {},
+  logger: Logger = noopLogger,
+) {
+  return new AgentExecutor(mcp, logger, {
     apiKey: "test",
     model: "claude-test",
     anthropic: fakeAnthropic(create),
+    ...opts,
   });
 }
 
@@ -72,6 +113,8 @@ describe("AgentExecutor.run", () => {
     const result = await buildExecutor(create).run("hi");
     expect(result.text).toBe("Hello there");
     expect(result.toolCalls).toEqual([]);
+    expect(result.stopReason).toBe("end_turn");
+    expect(result.truncated).toBe(false);
     expect(create).toHaveBeenCalledOnce();
   });
 
@@ -103,6 +146,13 @@ describe("AgentExecutor.run", () => {
     const toolResult = findToolResult(paramsOfCall(create, 1).messages);
     expect(toolResult.tool_use_id).toBe("t1");
     expect(toolResult.is_error).toBe(false);
+    // The run deadline travels with the tool call as well as the model calls.
+    expect(mcp.callTool).toHaveBeenCalledWith(
+      "kb_search",
+      { query: "a2a" },
+      { signal: expect.any(AbortSignal) },
+    );
+    expect(optionsOfCall(create, 0).signal).toBeInstanceOf(AbortSignal);
   });
 
   it("captures tool errors as is_error results instead of throwing", async () => {
@@ -128,6 +178,29 @@ describe("AgentExecutor.run", () => {
     expect(toolResult.is_error).toBe(true);
   });
 
+  it("never sends an empty tool_result when the tool error has no message", async () => {
+    // The API rejects `content: ""`, so an Error with an empty message used to
+    // turn one failed tool call into a failed request.
+    const create = vi
+      .fn()
+      .mockResolvedValueOnce({
+        stop_reason: "tool_use",
+        content: [{ type: "tool_use", id: "t1", name: "kb_search", input: {} }],
+      })
+      .mockResolvedValueOnce({
+        stop_reason: "end_turn",
+        content: [{ type: "text", text: "ok" }],
+      });
+    const mcp = fakeMcp({ callTool: vi.fn().mockRejectedValue(new Error("")) });
+
+    const result = await buildExecutor(create, mcp).run("q");
+
+    const toolResult = findToolResult(paramsOfCall(create, 1).messages);
+    expect(toolResult.content).toBe("tool call failed");
+    expect(toolResult.is_error).toBe(true);
+    expect(result.toolCalls[0]?.output).toBe("tool call failed");
+  });
+
   it("forces a final answer (no tools) when the tool-use budget is exhausted", async () => {
     const toolUse = {
       stop_reason: "tool_use",
@@ -149,12 +222,235 @@ describe("AgentExecutor.run", () => {
     const result = await buildExecutor(create).run("loop forever");
 
     expect(result.text).toBe("best effort answer");
-    expect(result.toolCalls).toHaveLength(6); // MAX_TOOL_TURNS
+    expect(result.toolCalls).toHaveLength(6); // DEFAULT_MAX_TOOL_TURNS
     // 6 loop calls + 1 final call.
     expect(create).toHaveBeenCalledTimes(7);
     // The final call keeps the tool definitions (the API requires them while
     // tool-use history is present) but disallows tool use so Claude must answer.
     expect(paramsOfCall(create, 6).tools).toBeDefined();
     expect(paramsOfCall(create, 6).tool_choice).toEqual({ type: "none" });
+  });
+
+  it("honours a configured tool-turn budget", async () => {
+    const toolUse = {
+      stop_reason: "tool_use",
+      content: [{ type: "tool_use", id: "t", name: "kb_search", input: {} }],
+    };
+    const create = vi.fn().mockResolvedValue({
+      stop_reason: "end_turn",
+      content: [{ type: "text", text: "done" }],
+    });
+    create.mockResolvedValueOnce(toolUse).mockResolvedValueOnce(toolUse);
+
+    const result = await buildExecutor(create, fakeMcp(), { maxToolTurns: 2 }).run("q");
+
+    expect(result.toolCalls).toHaveLength(2);
+    expect(create).toHaveBeenCalledTimes(3);
+    expect(paramsOfCall(create, 2).tool_choice).toEqual({ type: "none" });
+  });
+
+  it("treats a tool_use stop with no tool_use blocks as the final answer", async () => {
+    // Pushing an empty user message here is a 400 from the API; the old loop
+    // did exactly that.
+    const create = vi.fn().mockResolvedValue({
+      stop_reason: "tool_use",
+      content: [{ type: "text", text: "I would search, but did not" }],
+    });
+    const mcp = fakeMcp();
+
+    const result = await buildExecutor(create, mcp).run("q");
+
+    expect(result.text).toBe("I would search, but did not");
+    expect(create).toHaveBeenCalledOnce();
+    expect(mcp.callTool).not.toHaveBeenCalled();
+  });
+
+  it("resumes a paused turn without inventing a user message", async () => {
+    const rolesPerCall: string[][] = [];
+    const create = vi.fn((params: { messages: Array<{ role: string }> }) => {
+      // Snapshot now: the executor mutates `messages` in place between calls.
+      rolesPerCall.push(params.messages.map((m) => m.role));
+      return Promise.resolve(
+        rolesPerCall.length === 1
+          ? { stop_reason: "pause_turn", content: [{ type: "text", text: "still working" }] }
+          : { stop_reason: "end_turn", content: [{ type: "text", text: "resumed answer" }] },
+      );
+    });
+
+    const result = await buildExecutor(create).run("q");
+
+    expect(result.text).toBe("resumed answer");
+    expect(create).toHaveBeenCalledTimes(2);
+    // The resumed call ends with the paused assistant turn; no user message was added.
+    expect(rolesPerCall).toEqual([["user"], ["user", "assistant"]]);
+  });
+});
+
+describe("AgentExecutor stop reasons", () => {
+  it("keeps a partial answer on max_tokens and flags it as truncated", async () => {
+    const logger = makeLogger();
+    const create = vi.fn().mockResolvedValue({
+      stop_reason: "max_tokens",
+      content: [{ type: "text", text: "The answer begins" }],
+    });
+
+    const result = await buildExecutor(create, fakeMcp(), {}, logger).run("q");
+
+    expect(result.text).toBe("The answer begins");
+    expect(result.truncated).toBe(true);
+    expect(result.stopReason).toBe("max_tokens");
+    expect(logger.warn).toHaveBeenCalledWith(
+      expect.objectContaining({ stop_reason: "max_tokens" }),
+      expect.stringMatching(/truncated/),
+    );
+  });
+
+  it("returns a non-empty explanation when max_tokens left no text at all", async () => {
+    const create = vi.fn().mockResolvedValue({ stop_reason: "max_tokens", content: [] });
+
+    const result = await buildExecutor(create).run("q");
+
+    expect(result.text).not.toBe("");
+    expect(result.text).toMatch(/cut off/);
+    expect(result.truncated).toBe(true);
+  });
+
+  it("reports a refusal instead of returning an empty answer", async () => {
+    const logger = makeLogger();
+    const create = vi.fn().mockResolvedValue({
+      stop_reason: "refusal",
+      content: [],
+      stop_details: { type: "refusal", category: "cyber", explanation: "policy" },
+    });
+
+    const result = await buildExecutor(create, fakeMcp(), {}, logger).run("q");
+
+    expect(result.text).toMatch(/declined/);
+    expect(result.stopReason).toBe("refusal");
+    expect(result.truncated).toBe(false);
+    expect(logger.warn).toHaveBeenCalledWith(
+      expect.objectContaining({ category: "cyber" }),
+      expect.stringMatching(/declined/),
+    );
+  });
+
+  it("falls back to a placeholder when end_turn carries no text", async () => {
+    const create = vi.fn().mockResolvedValue({ stop_reason: "end_turn", content: [] });
+    const result = await buildExecutor(create).run("q");
+    expect(result.text).toBe("(no answer)");
+  });
+});
+
+describe("AgentExecutor deadlines", () => {
+  it("fails the run with a timeout once the deadline passes while the model hangs", async () => {
+    const create = hangingCreate();
+    const executor = buildExecutor(create, fakeMcp(), { runTimeoutMs: 20 });
+
+    const err: unknown = await executor.run("slow").catch((e: unknown) => e);
+
+    expect(err).toBeInstanceOf(ExecutorAbortedError);
+    expect((err as ExecutorAbortedError).reason).toBe("timeout");
+    expect((err as ExecutorAbortedError).message).toMatch(/20ms/);
+    expect(optionsOfCall(create, 0).signal?.aborted).toBe(true);
+  });
+
+  it("aborts a hanging tool call at the deadline too", async () => {
+    const create = vi.fn().mockResolvedValue({
+      stop_reason: "tool_use",
+      content: [{ type: "tool_use", id: "t1", name: "kb_search", input: {} }],
+    });
+    const mcp = fakeMcp({
+      callTool: vi.fn(
+        (_name: string, _args: unknown, opts: { signal: AbortSignal }) =>
+          new Promise<string>((_resolve, reject) => {
+            opts.signal.addEventListener("abort", () => reject(new Error("aborted")), {
+              once: true,
+            });
+          }),
+      ),
+    });
+
+    const err: unknown = await buildExecutor(create, mcp, { runTimeoutMs: 20 })
+      .run("q")
+      .catch((e: unknown) => e);
+
+    expect(err).toBeInstanceOf(ExecutorAbortedError);
+    expect((err as ExecutorAbortedError).reason).toBe("timeout");
+    // Only one model call: the aborted tool call must not be fed back as a result.
+    expect(create).toHaveBeenCalledOnce();
+  });
+
+  it("distinguishes a caller-side cancellation from a timeout", async () => {
+    const create = hangingCreate();
+    const controller = new AbortController();
+    const run = buildExecutor(create, fakeMcp(), { runTimeoutMs: 0 }).run("q", {
+      signal: controller.signal,
+    });
+    controller.abort();
+
+    const err: unknown = await run.catch((e: unknown) => e);
+
+    expect(err).toBeInstanceOf(ExecutorAbortedError);
+    expect((err as ExecutorAbortedError).reason).toBe("canceled");
+  });
+
+  it("rethrows ordinary upstream failures unchanged", async () => {
+    const create = vi.fn().mockRejectedValue(new Error("529 overloaded"));
+    await expect(buildExecutor(create).run("q")).rejects.toThrow("529 overloaded");
+  });
+});
+
+describe("AgentExecutor configuration", () => {
+  it("logs tool arguments at debug, never at info", async () => {
+    const logger = makeLogger();
+    const create = vi
+      .fn()
+      .mockResolvedValueOnce({
+        stop_reason: "tool_use",
+        content: [{ type: "tool_use", id: "t1", name: "kb_add", input: { body: "secret note" } }],
+      })
+      .mockResolvedValueOnce({ stop_reason: "end_turn", content: [{ type: "text", text: "ok" }] });
+
+    await buildExecutor(create, fakeMcp(), {}, logger).run("remember this");
+
+    const infoPayloads = logger.info.mock.calls.map((c) => JSON.stringify(c));
+    expect(infoPayloads.some((p) => p.includes("secret note"))).toBe(false);
+    expect(logger.debug).toHaveBeenCalledWith(
+      expect.objectContaining({ tool: "kb_add", args: { body: "secret note" } }),
+      expect.any(String),
+    );
+  });
+
+  it("sends the configured max_tokens, defaulting to a cap that does not truncate answers", async () => {
+    const create = vi.fn().mockResolvedValue({
+      stop_reason: "end_turn",
+      content: [{ type: "text", text: "x" }],
+    });
+    await buildExecutor(create).run("q");
+    expect(paramsOfCall(create, 0).max_tokens).toBe(DEFAULT_MAX_TOKENS);
+
+    await buildExecutor(create, fakeMcp(), { maxTokens: 512 }).run("q");
+    expect(paramsOfCall(create, 1).max_tokens).toBe(512);
+  });
+
+  it("builds the real client with a request timeout and retry count", () => {
+    const client = (opts: Partial<ExecutorOptions>) =>
+      (
+        new AgentExecutor(fakeMcp(), noopLogger, {
+          apiKey: "k",
+          model: "m",
+          ...opts,
+        }) as unknown as {
+          anthropic: Anthropic;
+        }
+      ).anthropic;
+
+    const defaults = client({});
+    expect(defaults.timeout).toBe(DEFAULT_REQUEST_TIMEOUT_MS);
+    expect(defaults.maxRetries).toBe(DEFAULT_MAX_RETRIES);
+
+    const tuned = client({ requestTimeoutMs: 1_234, maxRetries: 0 });
+    expect(tuned.timeout).toBe(1_234);
+    expect(tuned.maxRetries).toBe(0);
   });
 });

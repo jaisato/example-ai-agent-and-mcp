@@ -307,6 +307,46 @@ describe("TaskStore retention", () => {
   });
 });
 
+describe("TaskStore activeGraceMs 0", () => {
+  /**
+   * `0` used to remove the in-flight exemption altogether - the opposite of
+   * the other `0`s in the options, which disable a limit - so a documented
+   * setting made every sweep evict the very task a request was working on.
+   */
+  it("never evicts an unfinished task, however old, when the grace period is 0", () => {
+    let clockValue = 0;
+    const store = new TaskStore({
+      maxTasks: 1,
+      ttlMs: 100,
+      activeGraceMs: 0,
+      clock: () => clockValue,
+    });
+    const inFlight = store.create({ userMessage: userMessage() });
+    store.setStatus(inFlight.id, "working");
+
+    clockValue += 1_000_000;
+    // Both eviction paths run: the ttl sweep on create and the size cap.
+    const later = store.create({ userMessage: userMessage() });
+    store.setStatus(later.id, "completed");
+    store.create({ userMessage: userMessage() });
+
+    expect(store.get(inFlight.id)?.status.state).toBe("working");
+    expect(() => store.appendMessage(inFlight.id, userMessage("answer"))).not.toThrow();
+    expect(store.setStatus(inFlight.id, "completed").status.state).toBe("completed");
+  });
+
+  it("still expires finished tasks normally when the grace period is 0", () => {
+    let clockValue = 0;
+    const store = new TaskStore({ ttlMs: 100, activeGraceMs: 0, clock: () => clockValue });
+    const done = store.create({ userMessage: userMessage() });
+    store.setStatus(done.id, "completed");
+
+    clockValue += 1_000;
+
+    expect(store.get(done.id)).toBeUndefined();
+  });
+});
+
 describe("TaskStore lookups", () => {
   it("returns undefined for an unknown task", () => {
     expect(new TaskStore().get("nope")).toBeUndefined();

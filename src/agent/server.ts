@@ -16,8 +16,9 @@ import type {
   JsonRpcResponse,
   Message,
   Task,
+  TaskState,
 } from "../shared/types.js";
-import type { AgentExecutor } from "./executor.js";
+import { ExecutorAbortedError, type AgentExecutor, type ExecutorResult } from "./executor.js";
 import type { MessageSendParamsInput } from "./rpc-schemas.js";
 import { formatIssues, messageSendParamsSchema, tasksGetParamsSchema } from "./rpc-schemas.js";
 import type { TaskStore } from "./task-store.js";
@@ -239,43 +240,95 @@ async function handleMessageSend(
   const task = ctx.tasks.create({ contextId: userMessage.contextId, userMessage });
   ctx.tasks.setStatus(task.id, "working");
 
+  let result: ExecutorResult;
   try {
-    const result = await ctx.executor.run(userText);
+    result = await ctx.executor.run(userText);
+  } catch (err) {
+    return failTask(ctx, task, err);
+  }
 
-    const agentMessage: Message = {
-      messageId: randomUUID(),
-      role: "agent",
-      parts: [{ kind: "text", text: result.text }],
-      taskId: task.id,
-      contextId: task.contextId,
-    };
-    ctx.tasks.appendMessage(task.id, agentMessage);
-
-    const artifact: Artifact = {
-      artifactId: randomUUID(),
-      name: "answer",
-      parts: [
-        { kind: "text", text: result.text },
-        {
-          kind: "data",
-          data: { toolCalls: result.toolCalls },
+  const agentMessage: Message = {
+    messageId: randomUUID(),
+    role: "agent",
+    parts: [{ kind: "text", text: result.text }],
+    taskId: task.id,
+    contextId: task.contextId,
+  };
+  const artifact: Artifact = {
+    artifactId: randomUUID(),
+    name: "answer",
+    parts: [
+      { kind: "text", text: result.text },
+      {
+        kind: "data",
+        data: {
+          toolCalls: result.toolCalls,
+          stopReason: result.stopReason,
+          // Set when the model hit its output limit: `text` is a partial answer.
+          truncated: result.truncated,
         },
-      ],
-    };
+      },
+    ],
+  };
+
+  try {
+    ctx.tasks.appendMessage(task.id, agentMessage);
     ctx.tasks.setArtifacts(task.id, [artifact]);
     return ctx.tasks.setStatus(task.id, "completed");
   } catch (err) {
-    // Log the real error; tell the client something generic.
-    ctx.logger.error({ err, taskId: task.id }, "task failed");
-    const errorMessage: Message = {
-      messageId: randomUUID(),
-      role: "agent",
-      parts: [{ kind: "text", text: "Agent error: the request could not be completed." }],
-      taskId: task.id,
-      contextId: task.contextId,
+    // Only reachable when retention dropped the task while the executor ran
+    // (an unfinished task outliving A2A_ACTIVE_TASK_GRACE_MS). The answer
+    // exists, so the caller gets it - detached from the store, so it cannot be
+    // fetched again via tasks/get, which is the lesser loss.
+    ctx.logger.warn({ err, taskId: task.id }, "task evicted while in flight; answering anyway");
+    return {
+      ...task,
+      status: { state: "completed", timestamp: nowIso() },
+      history: [...task.history, agentMessage],
+      artifacts: [artifact],
     };
-    return ctx.tasks.setStatus(task.id, "failed", errorMessage);
   }
+}
+
+/**
+ * Records an executor failure on the task. The real error stays in the log and
+ * the client gets a generic message, except for a deadline, which is safe to
+ * name and useful to know. A canceled run maps to the `canceled` state so
+ * `tasks/cancel` only has to abort the signal.
+ */
+function failTask(ctx: { tasks: TaskStore; logger: Logger }, task: Task, err: unknown): Task {
+  let state: TaskState = "failed";
+  let text = "Agent error: the request could not be completed.";
+  if (err instanceof ExecutorAbortedError && err.reason === "timeout") {
+    ctx.logger.warn({ taskId: task.id, reason: err.message }, "task timed out");
+    text = "Agent error: the request timed out before an answer was produced.";
+  } else if (err instanceof ExecutorAbortedError) {
+    ctx.logger.info({ taskId: task.id }, "task canceled");
+    state = "canceled";
+    text = "The request was canceled.";
+  } else {
+    ctx.logger.error({ err, taskId: task.id }, "task failed");
+  }
+
+  const statusMessage: Message = {
+    messageId: randomUUID(),
+    role: "agent",
+    parts: [{ kind: "text", text }],
+    taskId: task.id,
+    contextId: task.contextId,
+  };
+  try {
+    return ctx.tasks.setStatus(task.id, state, statusMessage);
+  } catch (storeErr) {
+    // The task was evicted mid-flight (see above). Answer from the copy we
+    // hold instead of turning a reported failure into an internal error.
+    ctx.logger.warn({ err: storeErr, taskId: task.id }, "task evicted while in flight");
+    return { ...task, status: { state, timestamp: nowIso(), message: statusMessage } };
+  }
+}
+
+function nowIso(): string {
+  return new Date().toISOString();
 }
 
 function makeAuthMiddleware(expected: string): RequestHandler {

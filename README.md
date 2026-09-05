@@ -166,20 +166,36 @@ educational value of seeing the JSON-RPC layer is the whole point.
   - `A2A_TASK_TTL_MS` — how long a task stays retrievable via `tasks/get`
     (default `3600000`, `0` to disable expiry).
   - `A2A_ACTIVE_TASK_GRACE_MS` — how long a task that has not finished yet is
-    exempt from eviction (default `3600000`, `0` to remove the exemption).
+    exempt from eviction (default `3600000`; `0` means an unfinished task is
+    never evicted).
 
-  A task that is still executing is never evicted: `handleMessageSend` writes
+  A task that is still executing is not evicted: `handleMessageSend` writes
   the result back by id once the executor returns, and removing the task in
-  between makes that write — and the error path that would report it — throw, so
-  the caller gets an internal error instead of the answer. That exemption is
-  bounded by `A2A_ACTIVE_TASK_GRACE_MS`, because `executor.run()` has no timeout
-  of its own: without a bound, a hung upstream call would keep a task in
-  `working` for ever and reintroduce the leak. When concurrent requests push the
-  store past `A2A_MAX_TASKS` while all of them are in flight, the cap is exceeded
+  between would lose that write. The exemption is bounded by
+  `A2A_ACTIVE_TASK_GRACE_MS` as a second line of defence behind the executor's
+  own deadline (`A2A_EXECUTOR_TIMEOUT_MS`, below): a task that somehow stays
+  unfinished past both cannot pin memory for ever. Should a task be evicted
+  mid-flight anyway, the caller still receives its result — the task is just no
+  longer retrievable via `tasks/get`. When concurrent requests push the store
+  past `A2A_MAX_TASKS` while all of them are in flight, the cap is exceeded
   rather than a live task dropped, and the excess is reclaimed as those tasks
-  reach a terminal state. A production deployment would move
-  this to Redis or a database, where retention is the store's problem rather than
-  the process's.
+  reach a terminal state. A production deployment would move this to Redis or
+  a database, where retention is the store's problem rather than the process's.
+
+- **Bounded upstream calls.** Every Claude call carries a per-attempt timeout
+  (`ANTHROPIC_TIMEOUT_MS`, default 2 min) and a retry count
+  (`ANTHROPIC_MAX_RETRIES`, default 2), and the whole answer — model turns and
+  MCP tool calls — runs under one deadline (`A2A_EXECUTOR_TIMEOUT_MS`, default
+  5 min; `0` disables it). Past the deadline the task ends `failed` with a
+  message that says it timed out. The executor also handles every
+  `stop_reason`: an answer cut short by `max_tokens` is returned with
+  `truncated: true` in the artifact, a `refusal` is reported as such, and a
+  `pause_turn` is resumed.
+- **MCP child supervision.** If the MCP server process exits, tool calls fail
+  fast with a typed error instead of a transport error, the cached tool list is
+  dropped, `/readyz` reports 503, and the agent reconnects with exponential
+  backoff (0.5 s doubling up to 30 s). The child's stderr is logged line by
+  line at `warn`.
 
 - **MCP transport.** stdio is the simplest transport, ideal when the MCP
   server runs alongside the agent. For remote MCP servers swap

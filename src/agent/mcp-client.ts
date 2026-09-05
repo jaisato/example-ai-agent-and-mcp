@@ -1,5 +1,8 @@
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import {
+  StdioClientTransport,
+  type StdioServerParameters,
+} from "@modelcontextprotocol/sdk/client/stdio.js";
 import type { Logger } from "../shared/logger.js";
 
 export interface McpToolDescriptor {
@@ -8,44 +11,94 @@ export interface McpToolDescriptor {
   inputSchema: Record<string, unknown>;
 }
 
+/** The MCP server is not connected: not started yet, exited, or stopped. */
+export class McpUnavailableError extends Error {
+  constructor(message = "MCP server is not connected") {
+    super(message);
+    this.name = "McpUnavailableError";
+  }
+}
+
+export interface McpCallOptions {
+  /** Cancels the request; the executor threads its run deadline through here. */
+  signal?: AbortSignal;
+}
+
+export interface McpToolClientOptions {
+  command: string;
+  args: string[];
+  logger: Logger;
+  /**
+   * Backoff for reconnecting after the child exits: the delay doubles from
+   * `baseDelayMs` up to `maxDelayMs`. `maxAttempts: 0` (the default) retries
+   * for ever - a tool server that is down is a degraded agent, not a dead one.
+   */
+  reconnect?: { baseDelayMs?: number; maxDelayMs?: number; maxAttempts?: number };
+  /** How long `stop()` waits for the child to exit before killing it. */
+  stopTimeoutMs?: number;
+  /** Seams for tests; they default to the real SDK classes and `process.kill`. */
+  createTransport?: (params: StdioServerParameters) => StdioClientTransport;
+  createClient?: () => Client;
+  kill?: (pid: number, signal: NodeJS.Signals) => void;
+}
+
+const DEFAULT_RECONNECT = { baseDelayMs: 500, maxDelayMs: 30_000, maxAttempts: 0 };
+const DEFAULT_STOP_TIMEOUT_MS = 5_000;
+
 /**
  * Thin wrapper around the MCP SDK client that:
  *   - spawns the kb-mcp-server as a child process over stdio,
  *   - lists its tools at startup so the agent can pass them to Claude,
- *   - forwards `callTool` calls and normalises the textual response.
+ *   - forwards `callTool` calls and normalises the textual response,
+ *   - notices when the child dies and reconnects with backoff.
+ *
+ * The last point is what turns "the child crashed" from a silent failure -
+ * every tool call failing with a transport error while /healthz still said ok
+ * and the executor kept advertising tools it could not run - into a visible,
+ * self-healing one: `isHealthy()` drives `/readyz`, calls made while
+ * disconnected reject with McpUnavailableError, and the tool cache is dropped
+ * because the next server may advertise a different set.
  */
 export class McpToolClient {
-  private client?: Client;
-  private transport?: StdioClientTransport;
+  private connection?: { client: Client; transport: StdioClientTransport };
   private toolsCache?: McpToolDescriptor[];
+  private healthy = false;
+  private stopped = false;
+  private reconnectTimer?: NodeJS.Timeout;
+  private reconnectAttempts = 0;
 
-  constructor(private readonly opts: { command: string; args: string[]; logger: Logger }) {}
+  private readonly logger: Logger;
+  private readonly reconnect: Required<NonNullable<McpToolClientOptions["reconnect"]>>;
+  private readonly stopTimeoutMs: number;
+  private readonly createTransport: NonNullable<McpToolClientOptions["createTransport"]>;
+  private readonly createClient: NonNullable<McpToolClientOptions["createClient"]>;
+  private readonly kill: NonNullable<McpToolClientOptions["kill"]>;
 
-  async start(): Promise<void> {
-    this.transport = new StdioClientTransport({
-      command: this.opts.command,
-      args: this.opts.args,
-      env: childEnv(process.env),
-      stderr: "pipe",
-    });
-    this.client = new Client({ name: "knowledge-agent", version: "0.1.0" }, { capabilities: {} });
-    await this.client.connect(this.transport);
-    this.opts.logger.info("MCP client connected");
-
-    // Drain stderr from the child server into our logger so problems surface.
-    const stderr = this.transport.stderr;
-    if (stderr) {
-      stderr.on("data", (chunk: Buffer) => {
-        const line = chunk.toString().trimEnd();
-        if (line) this.opts.logger.debug({ src: "mcp-server" }, line);
-      });
-    }
+  constructor(private readonly opts: McpToolClientOptions) {
+    this.logger = opts.logger;
+    this.reconnect = { ...DEFAULT_RECONNECT, ...opts.reconnect };
+    this.stopTimeoutMs = opts.stopTimeoutMs ?? DEFAULT_STOP_TIMEOUT_MS;
+    this.createTransport = opts.createTransport ?? ((params) => new StdioClientTransport(params));
+    this.createClient =
+      opts.createClient ??
+      (() => new Client({ name: "knowledge-agent", version: "0.1.0" }, { capabilities: {} }));
+    this.kill = opts.kill ?? ((pid, signal) => process.kill(pid, signal));
   }
 
-  async listTools(): Promise<McpToolDescriptor[]> {
+  /** Spawns the server and completes the MCP handshake. Rejects if the child cannot start. */
+  async start(): Promise<void> {
+    this.stopped = false;
+    await this.connect();
+  }
+
+  /** Whether a live connection to the server exists right now. `/readyz` reports this. */
+  isHealthy(): boolean {
+    return this.healthy;
+  }
+
+  async listTools(options: McpCallOptions = {}): Promise<McpToolDescriptor[]> {
     if (this.toolsCache) return this.toolsCache;
-    const c = this.expect();
-    const { tools } = await c.listTools();
+    const { tools } = await this.expectConnected().listTools(undefined, { signal: options.signal });
     this.toolsCache = tools.map((t) => ({
       name: t.name,
       description: t.description ?? "",
@@ -57,9 +110,14 @@ export class McpToolClient {
     return this.toolsCache;
   }
 
-  async callTool(name: string, args: Record<string, unknown>): Promise<string> {
-    const c = this.expect();
-    const result = await c.callTool({ name, arguments: args });
+  async callTool(
+    name: string,
+    args: Record<string, unknown>,
+    options: McpCallOptions = {},
+  ): Promise<string> {
+    const result = await this.expectConnected().callTool({ name, arguments: args }, undefined, {
+      signal: options.signal,
+    });
     if (result.isError) {
       const text = collectText(result.content);
       throw new Error(`MCP tool '${name}' failed: ${text || "unknown error"}`);
@@ -67,15 +125,108 @@ export class McpToolClient {
     return collectText(result.content) || "(empty tool response)";
   }
 
+  /**
+   * Closes the connection and waits for the child to exit, killing it if it
+   * does not within `stopTimeoutMs`. Safe to call more than once, and it stops
+   * any reconnect that was pending.
+   */
   async stop(): Promise<void> {
-    await this.client?.close();
-    this.client = undefined;
-    this.transport = undefined;
+    this.stopped = true;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = undefined;
+    }
+    const conn = this.connection;
+    this.connection = undefined;
+    this.healthy = false;
+    this.toolsCache = undefined;
+    if (!conn) return;
+
+    const pid = conn.transport.pid;
+    const exited = await withTimeout(
+      conn.client.close().then(
+        () => true,
+        (err: unknown) => {
+          this.logger.warn({ err }, "closing the MCP connection failed");
+          return false;
+        },
+      ),
+      this.stopTimeoutMs,
+    );
+    if (!exited) {
+      this.logger.warn({ pid }, "MCP server did not exit in time; killing it");
+      if (pid !== null) {
+        try {
+          this.kill(pid, "SIGKILL");
+        } catch {
+          // Already gone.
+        }
+      }
+    }
   }
 
-  private expect(): Client {
-    if (!this.client) throw new Error("MCP client not started");
-    return this.client;
+  private async connect(): Promise<void> {
+    const transport = this.createTransport({
+      command: this.opts.command,
+      args: this.opts.args,
+      env: childEnv(process.env),
+      stderr: "pipe",
+    });
+    // The stream exists before the child does, so nothing it prints at startup
+    // is lost. Anything a tool server writes to stderr is a problem report; it
+    // goes out at warn, one line at a time, so log tooling can index it.
+    const stderr = transport.stderr;
+    if (stderr) forwardLines(stderr, (line) => this.logger.warn({ src: "mcp-server" }, line));
+
+    const client = this.createClient();
+    client.onerror = (err) => this.logger.warn({ err }, "MCP connection error");
+    client.onclose = () => this.onConnectionClosed(client);
+    await client.connect(transport);
+
+    this.connection = { client, transport };
+    this.healthy = true;
+    this.reconnectAttempts = 0;
+    this.logger.info({ pid: transport.pid }, "MCP client connected");
+  }
+
+  private onConnectionClosed(client: Client): void {
+    // A connection we already replaced, or closed ourselves in stop().
+    if (this.connection?.client !== client) return;
+    this.connection = undefined;
+    this.healthy = false;
+    this.toolsCache = undefined;
+    if (this.stopped) return;
+    this.logger.error("MCP server connection closed unexpectedly");
+    this.scheduleReconnect();
+  }
+
+  private scheduleReconnect(): void {
+    const { baseDelayMs, maxDelayMs, maxAttempts } = this.reconnect;
+    if (maxAttempts > 0 && this.reconnectAttempts >= maxAttempts) {
+      this.logger.error(
+        { attempts: this.reconnectAttempts },
+        "MCP reconnect attempts exhausted; tools stay unavailable",
+      );
+      return;
+    }
+    const attempt = this.reconnectAttempts++;
+    const delayMs = Math.min(baseDelayMs * 2 ** attempt, maxDelayMs);
+    this.logger.warn({ attempt: attempt + 1, delayMs }, "reconnecting to the MCP server");
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = undefined;
+      if (this.stopped) return;
+      this.connect().catch((err: unknown) => {
+        this.logger.warn({ err }, "MCP reconnect failed");
+        this.scheduleReconnect();
+      });
+    }, delayMs);
+    // A pending reconnect must not keep a shutting-down process alive.
+    this.reconnectTimer.unref();
+  }
+
+  private expectConnected(): Client {
+    if (!this.connection || !this.healthy) throw new McpUnavailableError();
+    return this.connection.client;
   }
 }
 
@@ -87,6 +238,44 @@ export function collectText(content: unknown): string {
     )
     .map((c) => c.text)
     .join("\n");
+}
+
+/** Re-emits a byte stream as complete, non-empty lines (the last partial line on end). */
+export function forwardLines(stream: NodeJS.EventEmitter, onLine: (line: string) => void): void {
+  let pending = "";
+  stream.on("data", (chunk: Buffer | string) => {
+    pending += chunk.toString();
+    let newline = pending.indexOf("\n");
+    while (newline !== -1) {
+      const line = pending.slice(0, newline).trimEnd();
+      pending = pending.slice(newline + 1);
+      if (line) onLine(line);
+      newline = pending.indexOf("\n");
+    }
+  });
+  stream.on("end", () => {
+    const line = pending.trimEnd();
+    pending = "";
+    if (line) onLine(line);
+  });
+}
+
+/** Resolves to `false` if `promise` has not settled within `ms`; the timer never outlives the race. */
+function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T | false> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => resolve(false), ms);
+    timer.unref();
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      () => {
+        clearTimeout(timer);
+        resolve(false);
+      },
+    );
+  });
 }
 
 /**

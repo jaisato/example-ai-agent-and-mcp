@@ -4,7 +4,12 @@ import { dirname, resolve } from "node:path";
 import { createLogger } from "../shared/logger.js";
 import { numberEnv } from "../shared/env.js";
 import { buildAgentCard } from "./agent-card.js";
-import { AgentExecutor } from "./executor.js";
+import {
+  AgentExecutor,
+  DEFAULT_MAX_RETRIES,
+  DEFAULT_REQUEST_TIMEOUT_MS,
+  DEFAULT_RUN_TIMEOUT_MS,
+} from "./executor.js";
 import { McpToolClient } from "./mcp-client.js";
 import { buildServer, type SecurityOptions } from "./server.js";
 import { TaskStore } from "./task-store.js";
@@ -51,14 +56,19 @@ async function main() {
     apiKey,
     model,
     maxTokens,
+    // Every upstream call is bounded: per-attempt timeout and retry count on
+    // the model client, and a wall-clock deadline for the whole run (0 = off).
+    requestTimeoutMs: numberEnv(process.env.ANTHROPIC_TIMEOUT_MS, DEFAULT_REQUEST_TIMEOUT_MS),
+    maxRetries: numberEnv(process.env.ANTHROPIC_MAX_RETRIES, DEFAULT_MAX_RETRIES, 0),
+    runTimeoutMs: numberEnv(process.env.A2A_EXECUTOR_TIMEOUT_MS, DEFAULT_RUN_TIMEOUT_MS, 0),
   });
   // Retention is bounded so a long-running agent does not accumulate every task
   // it has ever served. `0` on either knob disables that half of the policy.
   const tasks = new TaskStore({
     maxTasks: numberEnv(process.env.A2A_MAX_TASKS, 1000, 0),
     ttlMs: numberEnv(process.env.A2A_TASK_TTL_MS, 60 * 60 * 1000, 0),
-    // Caps how long an unfinished task is exempt from eviction, so a hung
-    // executor cannot pin memory indefinitely.
+    // Caps how long an unfinished task is exempt from eviction; `0` means an
+    // unfinished task is never evicted.
     activeGraceMs: numberEnv(process.env.A2A_ACTIVE_TASK_GRACE_MS, 60 * 60 * 1000, 0),
   });
   const card = buildAgentCard(publicUrl);

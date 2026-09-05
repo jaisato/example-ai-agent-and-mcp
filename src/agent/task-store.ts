@@ -16,12 +16,13 @@ const ACTIVE_STATES: ReadonlySet<TaskState> = new Set<TaskState>(["submitted", "
 /**
  * How long an unfinished task keeps that exemption.
  *
- * The exemption cannot be open-ended. `executor.run()` has no timeout of its
- * own, so a hung upstream call leaves a task in `working` forever; if that state
- * blocked eviction indefinitely, anyone able to make requests hang could pin
- * unbounded memory — the exact failure this store exists to prevent, reached by
- * a different route. Past this age an unfinished task is treated as abandoned
- * and becomes evictable like any other.
+ * The exemption is bounded by default. `executor.run()` has a deadline of its
+ * own (A2A_EXECUTOR_TIMEOUT_MS), so a hung upstream call fails the task rather
+ * than leaving it in `working`; this grace period is the second line of
+ * defence for the case where that deadline is disabled or something else keeps
+ * a task unfinished. Past this age an unfinished task is treated as abandoned
+ * and becomes evictable like any other. `0` removes the bound: an unfinished
+ * task is then never evicted - see `isProtected`.
  *
  * Eviction is lazy: it runs on `create()`, on a terminal `setStatus()` and on
  * `get()`, never on a timer. So the bound is "at most max(ttlMs, activeGraceMs)
@@ -51,7 +52,8 @@ export interface TaskStoreOptions {
   ttlMs?: number;
   /**
    * How long an unfinished task is exempt from eviction, in ms. Default 1 hour.
-   * `0` removes the exemption entirely. See DEFAULT_ACTIVE_GRACE_MS.
+   * `0` means the exemption never lapses: an unfinished task is never evicted.
+   * See DEFAULT_ACTIVE_GRACE_MS.
    */
   activeGraceMs?: number;
   /** Injectable clock, for tests. Defaults to `Date.now`. */
@@ -195,10 +197,15 @@ export class TaskStore {
   /**
    * Whether a task must survive eviction: it is still being executed, and has
    * not yet outlived the grace period that bounds that exemption.
+   *
+   * `activeGraceMs: 0` used to mean "no exemption at all", the opposite of
+   * every other `0` in this store's options, which disable a limit. With the
+   * cap or the ttl reached, an in-flight task was swept mid-run and the write
+   * of its own result threw. `0` now means the exemption has no time bound.
    */
   private isProtected(id: string, task: Task): boolean {
     if (!isActive(task)) return false;
-    if (this.activeGraceMs <= 0) return false;
+    if (this.activeGraceMs <= 0) return true;
 
     const created = this.createdAt.get(id);
     if (created === undefined) return false;

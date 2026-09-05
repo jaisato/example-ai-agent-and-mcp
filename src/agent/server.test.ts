@@ -3,8 +3,9 @@ import request from "supertest";
 import { buildServer, type SecurityOptions } from "./server.js";
 import { TaskStore } from "./task-store.js";
 import { buildAgentCard } from "./agent-card.js";
-import type { AgentExecutor, ExecutorResult } from "./executor.js";
+import { ExecutorAbortedError, type AgentExecutor, type ExecutorResult } from "./executor.js";
 import type { Logger } from "../shared/logger.js";
+import type { Message } from "../shared/types.js";
 
 const noopLogger = {
   debug: vi.fn(),
@@ -17,12 +18,13 @@ function makeApp(
   opts: {
     run?: () => Promise<ExecutorResult>;
     security?: SecurityOptions;
+    tasks?: TaskStore;
   } = {},
 ) {
   const executor = {
-    run: vi.fn(opts.run ?? (async () => ({ text: "answer", toolCalls: [] }))),
+    run: vi.fn(opts.run ?? (async () => answer("answer"))),
   } as unknown as AgentExecutor;
-  const tasks = new TaskStore();
+  const tasks = opts.tasks ?? new TaskStore();
   const app = buildServer({
     card: buildAgentCard("http://localhost:4000"),
     executor,
@@ -33,6 +35,10 @@ function makeApp(
   return { app, executor, tasks };
 }
 
+function answer(text: string, extra: Partial<ExecutorResult> = {}): ExecutorResult {
+  return { text, toolCalls: [], stopReason: "end_turn", truncated: false, ...extra };
+}
+
 function sendMessage(text = "hello", role = "user") {
   return {
     jsonrpc: "2.0",
@@ -40,6 +46,10 @@ function sendMessage(text = "hello", role = "user") {
     method: "message/send",
     params: { message: { messageId: "m1", role, parts: [{ kind: "text", text }] } },
   };
+}
+
+function userMessage(text = "x"): Message {
+  return { messageId: "other", role: "user", parts: [{ kind: "text", text }] };
 }
 
 describe("discovery + health", () => {
@@ -81,6 +91,18 @@ describe("JSON-RPC dispatch", () => {
     expect(res.body.result.status.state).toBe("completed");
     const agentReply = res.body.result.history.find((m: { role: string }) => m.role === "agent");
     expect(agentReply.parts[0].text).toBe("answer");
+  });
+
+  it("records the stop reason and truncation flag in the answer artifact", async () => {
+    const { app } = makeApp({
+      run: async () => answer("partial", { stopReason: "max_tokens", truncated: true }),
+    });
+    const res = await request(app).post("/").send(sendMessage());
+    expect(res.body.result.status.state).toBe("completed");
+    const data = res.body.result.artifacts[0].parts.find(
+      (p: { kind: string }) => p.kind === "data",
+    );
+    expect(data.data).toEqual({ toolCalls: [], stopReason: "max_tokens", truncated: true });
   });
 
   it("returns -32602 for a non-user message", async () => {
@@ -136,6 +158,78 @@ describe("error sanitizing", () => {
     const reply = res.body.result.status.message.parts[0].text;
     expect(reply).not.toContain("SECRET");
     expect(reply).toMatch(/could not be completed/);
+  });
+
+  it("names a timeout for what it is", async () => {
+    const { app } = makeApp({
+      run: async () => {
+        throw new ExecutorAbortedError("timeout", "executor deadline of 5ms exceeded");
+      },
+    });
+    const res = await request(app).post("/").send(sendMessage());
+    expect(res.body.result.status.state).toBe("failed");
+    expect(res.body.result.status.message.parts[0].text).toMatch(/timed out/);
+  });
+
+  it("moves a canceled run to the canceled state", async () => {
+    const { app } = makeApp({
+      run: async () => {
+        throw new ExecutorAbortedError("canceled", "executor run was canceled");
+      },
+    });
+    const res = await request(app).post("/").send(sendMessage());
+    expect(res.body.result.status.state).toBe("canceled");
+  });
+});
+
+describe("tasks evicted while in flight", () => {
+  // A store whose in-flight protection lapses after 1s, so a request that
+  // advances the clock past it and pushes the store over its cap evicts the
+  // very task being worked on. Both write-back paths used to throw here, so
+  // the caller got -32603 instead of the outcome that had already been
+  // computed.
+  function evictingStore(clock: () => number) {
+    return new TaskStore({ maxTasks: 1, ttlMs: 0, activeGraceMs: 1_000, clock });
+  }
+
+  it("still reports the failure when the store dropped the task", async () => {
+    let clockValue = 0;
+    const tasks = evictingStore(() => clockValue);
+    const { app } = makeApp({
+      tasks,
+      run: async () => {
+        clockValue += 5_000;
+        tasks.create({ userMessage: userMessage() });
+        throw new Error("upstream failed");
+      },
+    });
+
+    const res = await request(app).post("/").send(sendMessage());
+
+    expect(res.status).toBe(200);
+    expect(res.body.result.status.state).toBe("failed");
+    expect(res.body.result.status.message.parts[0].text).toMatch(/could not be completed/);
+  });
+
+  it("still returns the answer when the store dropped the task", async () => {
+    let clockValue = 0;
+    const tasks = evictingStore(() => clockValue);
+    const { app } = makeApp({
+      tasks,
+      run: async () => {
+        clockValue += 5_000;
+        tasks.create({ userMessage: userMessage() });
+        return answer("late but correct");
+      },
+    });
+
+    const res = await request(app).post("/").send(sendMessage());
+
+    expect(res.status).toBe(200);
+    expect(res.body.result.status.state).toBe("completed");
+    const agentReply = res.body.result.history.find((m: { role: string }) => m.role === "agent");
+    expect(agentReply.parts[0].text).toBe("late but correct");
+    expect(res.body.result.artifacts).toHaveLength(1);
   });
 });
 
