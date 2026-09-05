@@ -14,6 +14,49 @@ import type { Artifact, Message, Task, TaskState } from "../shared/types.js";
 const ACTIVE_STATES: ReadonlySet<TaskState> = new Set<TaskState>(["submitted", "working"]);
 
 /**
+ * Legal transitions of the A2A task lifecycle as this agent drives it.
+ *
+ *   submitted ──► working ──► completed | failed | canceled
+ *       │            │
+ *       │            └──► input-required ──► working | completed | failed | canceled
+ *       └──► completed | failed | canceled      (a task can end before it starts)
+ *
+ * Terminal states have no exits. `setStatus` rejects anything else, so a bug
+ * - or a late `tasks/cancel` racing a completion - cannot resurrect a finished
+ * task or record a state the history does not explain.
+ */
+const TRANSITIONS: Readonly<Record<TaskState, readonly TaskState[]>> = {
+  submitted: ["working", "completed", "failed", "canceled"],
+  working: ["completed", "failed", "canceled", "input-required"],
+  "input-required": ["working", "completed", "failed", "canceled"],
+  completed: [],
+  failed: [],
+  canceled: [],
+};
+
+export const TERMINAL_STATES: ReadonlySet<TaskState> = new Set<TaskState>([
+  "completed",
+  "failed",
+  "canceled",
+]);
+
+export function canTransition(from: TaskState, to: TaskState): boolean {
+  return TRANSITIONS[from].includes(to);
+}
+
+/** Thrown by `setStatus` for a transition the lifecycle does not allow. */
+export class InvalidTaskTransition extends Error {
+  constructor(
+    readonly taskId: string,
+    readonly from: TaskState,
+    readonly to: TaskState,
+  ) {
+    super(`Task ${taskId} cannot go from ${from} to ${to}`);
+    this.name = "InvalidTaskTransition";
+  }
+}
+
+/**
  * How long an unfinished task keeps that exemption.
  *
  * The exemption is bounded by default. `executor.run()` has a deadline of its
@@ -131,8 +174,16 @@ export class TaskStore {
     return task;
   }
 
+  /**
+   * Moves a task along the lifecycle. Throws InvalidTaskTransition for a move
+   * the state machine does not allow - including any move out of a terminal
+   * state and a move to the state the task is already in.
+   */
   setStatus(id: string, state: TaskState, statusMessage?: Message): Task {
     const task = this.expect(id);
+    if (!canTransition(task.status.state, state)) {
+      throw new InvalidTaskTransition(id, task.status.state, state);
+    }
     task.status = { state, timestamp: now(), message: statusMessage };
 
     // Reaching a terminal state is the moment a task becomes evictable, so the

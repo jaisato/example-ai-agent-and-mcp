@@ -1,8 +1,8 @@
 import "dotenv/config";
 import { randomUUID } from "node:crypto";
 import { argv } from "node:process";
-import { fileURLToPath } from "node:url";
 import { numberEnv } from "../shared/env.js";
+import { isDirectRun } from "../shared/main.js";
 import type { AgentCard, JsonRpcRequest, JsonRpcResponse, Message, Task } from "../shared/types.js";
 
 /**
@@ -186,7 +186,7 @@ export function isValidHttpUrl(value: string): boolean {
 
 // Only run when invoked directly (e.g. `tsx src/client/index.ts`), not when
 // imported by tests.
-if (argv[1] && fileURLToPath(import.meta.url) === argv[1]) {
+if (isDirectRun(import.meta.url)) {
   runClient(argv.slice(2)).then(
     (code) => process.exit(code),
     (err: unknown) => {

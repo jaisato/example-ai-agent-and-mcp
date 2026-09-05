@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { TaskStore } from "./task-store.js";
+import { canTransition, InvalidTaskTransition, TaskStore, TERMINAL_STATES } from "./task-store.js";
 import type { Message } from "../shared/types.js";
 
 function userMessage(text = "hi"): Message {
@@ -344,6 +344,87 @@ describe("TaskStore activeGraceMs 0", () => {
     clockValue += 1_000;
 
     expect(store.get(done.id)).toBeUndefined();
+  });
+});
+
+describe("TaskStore state machine", () => {
+  const start = (store: TaskStore) => store.create({ userMessage: userMessage() });
+
+  it("walks the happy path submitted → working → completed", () => {
+    const store = new TaskStore();
+    const task = start(store);
+    expect(store.setStatus(task.id, "working").status.state).toBe("working");
+    expect(store.setStatus(task.id, "completed").status.state).toBe("completed");
+  });
+
+  it("lets a task end straight from submitted, and be canceled or fail from working", () => {
+    const store = new TaskStore();
+    for (const end of ["completed", "failed", "canceled"] as const) {
+      const fromSubmitted = start(store);
+      expect(store.setStatus(fromSubmitted.id, end).status.state).toBe(end);
+
+      const fromWorking = start(store);
+      store.setStatus(fromWorking.id, "working");
+      expect(store.setStatus(fromWorking.id, end).status.state).toBe(end);
+    }
+  });
+
+  it("represents input-required and resumes work from it", () => {
+    const store = new TaskStore();
+    const task = start(store);
+    store.setStatus(task.id, "working");
+    expect(store.setStatus(task.id, "input-required").status.state).toBe("input-required");
+    expect(store.setStatus(task.id, "working").status.state).toBe("working");
+    store.setStatus(task.id, "input-required");
+    expect(store.setStatus(task.id, "canceled").status.state).toBe("canceled");
+  });
+
+  it("refuses to leave a terminal state", () => {
+    const store = new TaskStore();
+    for (const terminal of ["completed", "failed", "canceled"] as const) {
+      const task = start(store);
+      store.setStatus(task.id, terminal);
+      for (const next of ["submitted", "working", "completed", "failed", "canceled"] as const) {
+        expect(() => store.setStatus(task.id, next)).toThrow(InvalidTaskTransition);
+      }
+      // The refused transition left the task untouched.
+      expect(store.get(task.id)?.status.state).toBe(terminal);
+    }
+  });
+
+  it("refuses moving backwards or to the same state", () => {
+    const store = new TaskStore();
+    const task = start(store);
+    expect(() => store.setStatus(task.id, "submitted")).toThrow(InvalidTaskTransition);
+    store.setStatus(task.id, "working");
+    expect(() => store.setStatus(task.id, "working")).toThrow(/cannot go from working to working/);
+    expect(() => store.setStatus(task.id, "submitted")).toThrow(InvalidTaskTransition);
+    expect(canTransition("working", "submitted")).toBe(false);
+  });
+
+  it("names the task and both states in the error", () => {
+    const store = new TaskStore();
+    const task = start(store);
+    store.setStatus(task.id, "completed");
+    try {
+      store.setStatus(task.id, "working");
+      expect.unreachable("transition must throw");
+    } catch (err) {
+      expect(err).toBeInstanceOf(InvalidTaskTransition);
+      const e = err as InvalidTaskTransition;
+      expect(e.taskId).toBe(task.id);
+      expect(e.from).toBe("completed");
+      expect(e.to).toBe("working");
+    }
+  });
+
+  it("agrees with the terminal-state set", () => {
+    for (const state of TERMINAL_STATES) {
+      for (const next of ["working", "input-required", "completed"] as const) {
+        expect(canTransition(state, next)).toBe(false);
+      }
+    }
+    expect(TERMINAL_STATES.has("working")).toBe(false);
   });
 });
 

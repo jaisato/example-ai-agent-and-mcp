@@ -95,10 +95,26 @@ describe("KnowledgeBase.open", () => {
 });
 
 describe("KnowledgeBase.search", () => {
-  it("returns the first notes (capped by limit) for an empty query", async () => {
+  const at = "2024-01-01T00:00:00.000Z";
+  async function kbWith(
+    notes: Array<{ id: string; title: string; body: string; tags?: string[] }>,
+  ) {
+    const path = join(dir, "kb.json");
+    await writeFile(
+      path,
+      JSON.stringify({ notes: notes.map((n) => ({ tags: [], createdAt: at, ...n })) }),
+      "utf8",
+    );
+    return KnowledgeBase.open(path);
+  }
+
+  it("matches nothing for a query without any word tokens", async () => {
+    // An empty query used to return the first `limit` notes, which made the
+    // model believe an unrelated note answered its question.
     const kb = await KnowledgeBase.open();
-    expect(kb.search("", 2)).toHaveLength(2);
-    expect(kb.search("   ")).toHaveLength(3);
+    expect(kb.search("")).toEqual([]);
+    expect(kb.search("   ")).toEqual([]);
+    expect(kb.search("?!, --")).toEqual([]);
   });
 
   it("returns nothing when no note matches", async () => {
@@ -138,6 +154,71 @@ describe("KnowledgeBase.search", () => {
   it("respects the result limit", async () => {
     const kb = await KnowledgeBase.open();
     expect(kb.search("protocol", 1)).toHaveLength(1);
+  });
+
+  it("ignores case and punctuation in the query", async () => {
+    const kb = await KnowledgeBase.open();
+    const hits = kb.search("What is A2A?");
+    expect(hits.length).toBeGreaterThan(0);
+    expect(hits[0]?.title).toBe("A2A protocol");
+  });
+
+  it("scores each term once per field, so repetition in a body does not win", async () => {
+    const kb = await kbWith([
+      { id: "spam", title: "Unrelated", body: "widgets widgets widgets widgets widgets" },
+      { id: "title", title: "Widgets", body: "one mention of widgets" },
+    ]);
+    expect(kb.search("widgets").map((n) => n.id)).toEqual(["title", "spam"]);
+  });
+
+  it("ranks a note matching more of the query terms higher", async () => {
+    const kb = await kbWith([
+      { id: "one", title: "Deploy guide", body: "how to deploy" },
+      { id: "both", title: "Deploy runbook", body: "restart the service after deploy" },
+    ]);
+    expect(kb.search("deploy restart").map((n) => n.id)).toEqual(["both", "one"]);
+  });
+
+  it("weighs title above tags above body", async () => {
+    const kb = await kbWith([
+      { id: "body", title: "Alpha", body: "mentions kubernetes here" },
+      { id: "tag", title: "Beta", body: "nothing", tags: ["kubernetes"] },
+      { id: "title", title: "Kubernetes notes", body: "nothing" },
+    ]);
+    expect(kb.search("kubernetes").map((n) => n.id)).toEqual(["title", "tag", "body"]);
+  });
+
+  it("matches longer tokens by prefix, so a singular finds its plural", async () => {
+    const kb = await KnowledgeBase.open();
+    // "agent" is a prefix of the tag "agents" and of "agent-to-agent" in the body.
+    expect(kb.search("agent").some((n) => n.title === "A2A protocol")).toBe(true);
+    // Short terms only match whole tokens: "a2a" must not match "a2aX".
+    const short = await kbWith([{ id: "x", title: "a2ax", body: "" }]);
+    expect(short.search("a2a")).toEqual([]);
+  });
+
+  it("does not match across word boundaries the old substring search accepted", async () => {
+    const kb = await kbWith([{ id: "x", title: "Interoperability", body: "" }]);
+    // "era" is inside the title but is neither a token nor a prefix of one.
+    expect(kb.search("era")).toEqual([]);
+  });
+});
+
+describe("KnowledgeBase caps", () => {
+  it("refuses to grow past maxNotes and leaves the list unchanged", async () => {
+    const kb = await KnowledgeBase.open(undefined, { maxNotes: 3 });
+    await expect(kb.add({ title: "fourth", body: "b" })).rejects.toThrow(/full \(3 notes\)/);
+    expect(kb.list()).toHaveLength(3);
+  });
+
+  it("refuses a note over maxNoteChars, counting title, body and tags", async () => {
+    const kb = await KnowledgeBase.open(undefined, { maxNoteChars: 10 });
+    await expect(kb.add({ title: "12345", body: "12345", tags: ["x"] })).rejects.toThrow(
+      /too large \(11 characters; the limit is 10\)/,
+    );
+    await expect(kb.add({ title: "12345", body: "12345" })).resolves.toMatchObject({
+      title: "12345",
+    });
   });
 });
 

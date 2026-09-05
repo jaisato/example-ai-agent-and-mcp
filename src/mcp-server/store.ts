@@ -29,8 +29,17 @@ const defaultWarn: WarnFn = (message, err) => {
   process.stderr.write(`[kb-store] ${message}: ${(err as Error)?.message ?? err}\n`);
 };
 
+/** Notes the store accepts before `add` starts refusing; env MCP_KB_MAX_NOTES. */
+export const DEFAULT_MAX_NOTES = 10_000;
+/** Characters (title + body + tags) one note may hold; env MCP_KB_MAX_NOTE_CHARS. */
+export const DEFAULT_MAX_NOTE_CHARS = 20_000;
+
 export interface KnowledgeBaseOptions {
   onWarn?: WarnFn;
+  /** Default DEFAULT_MAX_NOTES. */
+  maxNotes?: number;
+  /** Default DEFAULT_MAX_NOTE_CHARS. */
+  maxNoteChars?: number;
 }
 
 /**
@@ -46,21 +55,37 @@ export interface KnowledgeBaseOptions {
  *     `list()` and `search()` return is never more than what disk holds;
  *   - a file that fails validation is moved aside, never overwritten, and the
  *     warning names the backup so its notes can be recovered.
+ *
+ * Every note lives in memory and is rewritten on each add, so the store is
+ * capped in count and note size; a model that keeps calling kb_add cannot grow
+ * the process or the file without bound.
  */
 export class KnowledgeBase {
   private notes: Note[] = [];
   private readonly path?: string;
+  private readonly maxNotes: number;
+  private readonly maxNoteChars: number;
   /** Serializes adds so concurrent writers see, and persist, each other's notes. */
   private writeChain: Promise<void> = Promise.resolve();
 
-  private constructor(path: string | undefined, notes: Note[]) {
+  private constructor(
+    path: string | undefined,
+    notes: Note[],
+    caps: { maxNotes: number; maxNoteChars: number },
+  ) {
     this.path = path;
     this.notes = notes;
+    this.maxNotes = caps.maxNotes;
+    this.maxNoteChars = caps.maxNoteChars;
   }
 
   static async open(path?: string, options: KnowledgeBaseOptions = {}): Promise<KnowledgeBase> {
     const onWarn = options.onWarn ?? defaultWarn;
-    if (!path) return new KnowledgeBase(undefined, seedNotes());
+    const caps = {
+      maxNotes: options.maxNotes ?? DEFAULT_MAX_NOTES,
+      maxNoteChars: options.maxNoteChars ?? DEFAULT_MAX_NOTE_CHARS,
+    };
+    if (!path) return new KnowledgeBase(undefined, seedNotes(), caps);
 
     let raw: string;
     try {
@@ -68,7 +93,7 @@ export class KnowledgeBase {
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code === "ENOENT") {
         // First boot: create the file with seed data.
-        const kb = new KnowledgeBase(path, seedNotes());
+        const kb = new KnowledgeBase(path, seedNotes(), caps);
         await kb.flush();
         return kb;
       }
@@ -77,7 +102,7 @@ export class KnowledgeBase {
 
     try {
       const parsed = KbFileSchema.parse(JSON.parse(raw));
-      return new KnowledgeBase(path, parsed.notes);
+      return new KnowledgeBase(path, parsed.notes, caps);
     } catch (err) {
       // Malformed JSON or schema mismatch: don't crash the server, but don't
       // write seed data over whatever the file still holds either. Move it
@@ -89,7 +114,7 @@ export class KnowledgeBase {
         `knowledge base at ${path} is invalid; moved it to ${backup} and starting from seed data`,
         err,
       );
-      const kb = new KnowledgeBase(path, seedNotes());
+      const kb = new KnowledgeBase(path, seedNotes(), caps);
       await kb.flush();
       return kb;
     }
@@ -99,29 +124,48 @@ export class KnowledgeBase {
     return [...this.notes];
   }
 
+  /**
+   * Ranked full-text search. The query is split into word tokens; a note
+   * scores once per distinct term and field it matches (title 3, tags 2,
+   * body 1), so a word repeated throughout a body cannot outrank a note that
+   * carries it in the title, and a title hit is not counted again through
+   * the body. Terms of four or more characters also match by prefix, so
+   * "agent" finds "agents". A query with no tokens matches nothing.
+   */
   search(query: string, limit = 5): Note[] {
-    const q = query.toLowerCase().trim();
-    if (!q) return this.notes.slice(0, limit);
-    const scored = this.notes
-      .map((n) => ({ note: n, score: score(n, q) }))
+    const terms = [...new Set(tokenize(query))];
+    if (terms.length === 0) return [];
+    return this.notes
+      .map((note) => ({ note, score: score(note, terms) }))
       .filter((x) => x.score > 0)
       .sort((a, b) => b.score - a.score)
-      .slice(0, limit);
-    return scored.map((s) => s.note);
+      .slice(0, Math.max(0, limit))
+      .map((x) => x.note);
   }
 
   /**
    * Appends a note. Resolves once it is on disk; rejects - with the in-memory
-   * list unchanged - if the write fails. Adds are serialized so each one is
-   * validated against, and written on top of, the notes committed before it.
+   * list unchanged - if the write fails or a cap is hit. Adds are serialized
+   * so each one is validated against, and written on top of, the notes
+   * committed before it.
    */
   add(input: { title: string; body: string; tags?: string[] }): Promise<Note> {
     const run = this.writeChain.then(async () => {
+      if (this.notes.length >= this.maxNotes) {
+        throw new Error(`knowledge base is full (${this.maxNotes} notes)`);
+      }
+      const tags = input.tags ?? [];
+      const size = input.title.length + input.body.length + tags.join("").length;
+      if (size > this.maxNoteChars) {
+        throw new Error(
+          `note is too large (${size} characters; the limit is ${this.maxNoteChars})`,
+        );
+      }
       const note: Note = {
         id: randomUUID(),
         title: input.title,
         body: input.body,
-        tags: input.tags ?? [],
+        tags,
         createdAt: new Date().toISOString(),
       };
       const next = [...this.notes, note];
@@ -157,15 +201,37 @@ export class KnowledgeBase {
 
 function noop(): void {}
 
-function score(note: Note, q: string): number {
-  const haystack = `${note.title}\n${note.body}\n${note.tags.join(" ")}`.toLowerCase();
-  let s = 0;
-  for (const term of q.split(/\s+/).filter(Boolean)) {
-    if (haystack.includes(term)) s += 1;
-    if (note.title.toLowerCase().includes(term)) s += 2;
-    if (note.tags.some((t) => t.toLowerCase() === term)) s += 3;
+const TITLE_WEIGHT = 3;
+const TAG_WEIGHT = 2;
+const BODY_WEIGHT = 1;
+/** Shortest term that is also matched as a prefix of a longer token. */
+const PREFIX_MIN_LENGTH = 4;
+
+/** Lower-cased word tokens: runs of letters and digits, in any script. */
+export function tokenize(text: string): string[] {
+  return text
+    .toLowerCase()
+    .split(/[^\p{L}\p{N}]+/u)
+    .filter(Boolean);
+}
+
+function matches(tokens: readonly string[], term: string): boolean {
+  return tokens.some(
+    (token) => token === term || (term.length >= PREFIX_MIN_LENGTH && token.startsWith(term)),
+  );
+}
+
+function score(note: Note, terms: readonly string[]): number {
+  const title = tokenize(note.title);
+  const tags = note.tags.flatMap(tokenize);
+  const body = tokenize(note.body);
+  let total = 0;
+  for (const term of terms) {
+    if (matches(title, term)) total += TITLE_WEIGHT;
+    if (matches(tags, term)) total += TAG_WEIGHT;
+    if (matches(body, term)) total += BODY_WEIGHT;
   }
-  return s;
+  return total;
 }
 
 function seedNotes(): Note[] {

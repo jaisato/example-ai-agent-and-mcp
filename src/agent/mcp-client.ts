@@ -282,13 +282,16 @@ function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T | false> {
  * Variables the knowledge-base server actually reads, plus the ones the OS
  * needs to start a Node process at all.
  *
- * `MCP_KB_PATH` selects the note store, `LOG_LEVEL` and `NODE_ENV` configure
- * the shared logger. The rest is what `process.execPath` needs to resolve
- * modules and a home directory (`SystemRoot` and `COMSPEC` are the Windows
- * equivalents; child processes fail to spawn there without them).
+ * `MCP_KB_PATH` selects the note store and `MCP_KB_MAX_*` cap it; `LOG_LEVEL`
+ * and `NODE_ENV` configure the shared logger. The rest is what
+ * `process.execPath` needs to resolve modules and a home directory
+ * (`SystemRoot` and `COMSPEC` are the Windows equivalents; child processes
+ * fail to spawn there without them).
  */
 const CHILD_ENV_ALLOWLIST: readonly string[] = [
   "MCP_KB_PATH",
+  "MCP_KB_MAX_NOTES",
+  "MCP_KB_MAX_NOTE_CHARS",
   "LOG_LEVEL",
   "NODE_ENV",
   "NODE_PATH",
