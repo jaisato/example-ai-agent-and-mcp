@@ -5,17 +5,32 @@ on:
     branches: ["**"]
   pull_request:
 
+# The workflow only reads the repository; nothing here writes back to it.
+permissions:
+  contents: read
+
+# A new push to the same branch supersedes the run in progress.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  build:
+  verify:
+    name: Verify (Node ${{ matrix.node }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # Node 20 is end-of-life; the image and `engines.node` target 22.
+        node: ["22", "24"]
     steps:
       - uses: actions/checkout@v4
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: "20"
-          cache: "npm"
+          node-version: ${{ matrix.node }}
+          cache: npm
 
       - name: Install dependencies
         run: npm ci
@@ -26,8 +41,57 @@ jobs:
       - name: Lint
         run: npm run lint
 
-      - name: Test (with coverage)
+      - name: Check formatting
+        run: npm run format:check
+
+      - name: Test (coverage thresholds enforced)
         run: npm run test:coverage
 
       - name: Build
         run: npm run build
+
+  audit:
+    name: Dependency audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      # Fails on high and critical advisories against the lockfile; moderate
+      # ones are reported in the log only.
+      - name: npm audit
+        run: npm audit --audit-level=high
+
+  docker:
+    name: Docker image
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build the image
+        run: docker build --tag example-ai-agent-a2a-mcp:ci .
+
+      # A placeholder key is enough to boot: the agent only calls the model API
+      # once a message arrives. /readyz answering 200 proves the compiled MCP
+      # child started inside the pruned runtime image.
+      - name: Smoke-test the runtime image
+        run: |
+          docker run --detach --init --name agent --publish 4000:4000 \
+            --env ANTHROPIC_API_KEY=ci-placeholder example-ai-agent-a2a-mcp:ci
+          for _ in $(seq 1 30); do
+            if curl --fail --silent --show-error http://localhost:4000/readyz; then
+              echo
+              echo "agent is ready"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "agent did not become ready in time" >&2
+          exit 1
+
+      - name: Container logs
+        if: always()
+        run: docker logs agent || true

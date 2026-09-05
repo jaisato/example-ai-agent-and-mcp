@@ -8,8 +8,11 @@ export default defineConfig({
       provider: "v8",
       reporter: ["text", "html"],
       include: ["src/**/*.ts"],
-      // Entrypoints are exercised by the demo smoke test, not unit tests.
-      exclude: ["src/**/*.test.ts", "src/agent/index.ts", "src/mcp-server/index.ts"],
+      exclude: ["src/**/*.test.ts"],
+      // Floors, not targets: `npm run test:coverage` (and CI) fail when a
+      // change drops below them. The entrypoints count too - their bootstrap
+      // is exported and tested; only the run-directly guards stay uncovered.
+      thresholds: { lines: 85, statements: 85, branches: 75, functions: 85 },
     },
   },
 });
