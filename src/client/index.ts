@@ -3,13 +3,7 @@ import { randomUUID } from "node:crypto";
 import { argv } from "node:process";
 import { fileURLToPath } from "node:url";
 import { numberEnv } from "../shared/env.js";
-import type {
-  AgentCard,
-  JsonRpcRequest,
-  JsonRpcResponse,
-  Message,
-  Task,
-} from "../shared/types.js";
+import type { AgentCard, JsonRpcRequest, JsonRpcResponse, Message, Task } from "../shared/types.js";
 
 /**
  * Minimal A2A client. Discovers an agent via its Agent Card and sends a
@@ -71,8 +65,8 @@ async function main() {
   const task = json.result;
   const lastAgentMsg = [...task.history].reverse().find((m) => m.role === "agent");
   const text =
-    lastAgentMsg?.parts.find((p): p is { kind: "text"; text: string } => p.kind === "text")
-      ?.text ?? "(no answer)";
+    lastAgentMsg?.parts.find((p): p is { kind: "text"; text: string } => p.kind === "text")?.text ??
+    "(no answer)";
 
   console.log(text);
   console.error(`\n[task ${task.id} state=${task.status.state}]`);
@@ -91,11 +85,14 @@ export function parseArgs(argv: string[]): CliArgs {
   const rest: string[] = [];
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
-    if (a === "--agent" && argv[i + 1]) {
-      agent = argv[++i];
-    } else if (a === "--token" && argv[i + 1]) {
-      token = argv[++i];
-    } else {
+    const next = argv[i + 1];
+    if (a === "--agent" && next) {
+      agent = next;
+      i++;
+    } else if (a === "--token" && next) {
+      token = next;
+      i++;
+    } else if (a !== undefined) {
       rest.push(a);
     }
   }

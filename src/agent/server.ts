@@ -225,7 +225,7 @@ async function handleMessageSend(
   // Shape, role and "has usable text" are all settled by the schema before the
   // request reaches here, so this body only deals with the size budget, which
   // is configuration rather than protocol.
-  const userMessage = params.message as Message;
+  const userMessage: Message = params.message;
   const userText = userMessage.parts
     .filter((p): p is { kind: "text"; text: string } => p.kind === "text")
     .map((p) => p.text)
@@ -281,8 +281,8 @@ async function handleMessageSend(
 function makeAuthMiddleware(expected: string): RequestHandler {
   return (req, res, next) => {
     const header = req.headers.authorization ?? "";
-    const match = /^Bearer (.+)$/.exec(header);
-    if (!match || !safeEqual(match[1], expected)) {
+    const presented = /^Bearer (.+)$/.exec(header)?.[1];
+    if (presented === undefined || !safeEqual(presented, expected)) {
       res.status(401).json(rpcError(null, -32000, "Unauthorized"));
       return;
     }

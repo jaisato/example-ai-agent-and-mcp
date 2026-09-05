@@ -1,18 +1,18 @@
 # A2A in this example
 
 A2A (Agent-to-Agent) is an open protocol that standardises how independent
-agents *discover* each other and *exchange messages* irrespective of how they
+agents _discover_ each other and _exchange messages_ irrespective of how they
 are implemented internally. Spec: <https://a2aproject.github.io/A2A/>.
 
 ## What this repo implements
 
-| Surface | Endpoint | Notes |
-|---|---|---|
-| Agent Card | `GET /.well-known/agent.json` | Discovery + skill catalog |
-| Health | `GET /healthz` | Convenience, not part of the spec |
-| RPC | `POST /` | JSON-RPC 2.0 |
-| `message/send` | RPC method | Synchronous turn; returns a `Task` |
-| `tasks/get` | RPC method | Fetch the latest state of a task |
+| Surface        | Endpoint                      | Notes                              |
+| -------------- | ----------------------------- | ---------------------------------- |
+| Agent Card     | `GET /.well-known/agent.json` | Discovery + skill catalog          |
+| Health         | `GET /healthz`                | Convenience, not part of the spec  |
+| RPC            | `POST /`                      | JSON-RPC 2.0                       |
+| `message/send` | RPC method                    | Synchronous turn; returns a `Task` |
+| `tasks/get`    | RPC method                    | Fetch the latest state of a task   |
 
 Not implemented (left as exercises):
 
@@ -52,10 +52,7 @@ delegate to.
 type Message = {
   messageId: string;
   role: "user" | "agent";
-  parts: Array<
-    | { kind: "text"; text: string }
-    | { kind: "data"; data: Record<string, unknown> }
-  >;
+  parts: Array<{ kind: "text"; text: string } | { kind: "data"; data: Record<string, unknown> }>;
   taskId?: string;
   contextId?: string;
 };

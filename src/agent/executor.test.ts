@@ -43,7 +43,16 @@ function fakeAnthropic(create: ReturnType<typeof vi.fn>): Anthropic {
 // message's content for the tool_result block rather than relying on position.
 function findToolResult(messages: Array<{ content: unknown }>) {
   const blocks = messages.flatMap((m) => (Array.isArray(m.content) ? m.content : []));
-  return blocks.find((b: { type?: string }) => b.type === "tool_result");
+  const found = blocks.find((b: { type?: string }) => b.type === "tool_result");
+  if (!found) throw new Error("no tool_result block in the recorded messages");
+  return found;
+}
+
+/** The request params recorded for the n-th `messages.create` call. */
+function paramsOfCall(create: ReturnType<typeof vi.fn>, n: number) {
+  const call = create.mock.calls[n];
+  if (!call) throw new Error(`messages.create was not called ${n + 1} times`);
+  return call[0];
 }
 
 function buildExecutor(create: ReturnType<typeof vi.fn>, mcp = fakeMcp()) {
@@ -80,7 +89,9 @@ describe("AgentExecutor.run", () => {
         stop_reason: "end_turn",
         content: [{ type: "text", text: "final answer" }],
       });
-    const mcp = fakeMcp({ callTool: vi.fn().mockResolvedValue("search hit") } as Partial<McpToolClient>);
+    const mcp = fakeMcp({
+      callTool: vi.fn().mockResolvedValue("search hit"),
+    });
 
     const result = await buildExecutor(create, mcp).run("what is a2a?");
 
@@ -89,7 +100,7 @@ describe("AgentExecutor.run", () => {
       { name: "kb_search", input: { query: "a2a" }, output: "search hit" },
     ]);
     // The second call must carry the tool_result back to the model.
-    const toolResult = findToolResult(create.mock.calls[1][0].messages);
+    const toolResult = findToolResult(paramsOfCall(create, 1).messages);
     expect(toolResult.tool_use_id).toBe("t1");
     expect(toolResult.is_error).toBe(false);
   });
@@ -107,13 +118,13 @@ describe("AgentExecutor.run", () => {
       });
     const mcp = fakeMcp({
       callTool: vi.fn().mockRejectedValue(new Error("boom")),
-    } as Partial<McpToolClient>);
+    });
 
     const result = await buildExecutor(create, mcp).run("q");
 
     expect(result.text).toBe("recovered");
-    expect(result.toolCalls[0].output).toContain("boom");
-    const toolResult = findToolResult(create.mock.calls[1][0].messages);
+    expect(result.toolCalls[0]?.output).toContain("boom");
+    const toolResult = findToolResult(paramsOfCall(create, 1).messages);
     expect(toolResult.is_error).toBe(true);
   });
 
@@ -143,7 +154,7 @@ describe("AgentExecutor.run", () => {
     expect(create).toHaveBeenCalledTimes(7);
     // The final call keeps the tool definitions (the API requires them while
     // tool-use history is present) but disallows tool use so Claude must answer.
-    expect(create.mock.calls[6][0].tools).toBeDefined();
-    expect(create.mock.calls[6][0].tool_choice).toEqual({ type: "none" });
+    expect(paramsOfCall(create, 6).tools).toBeDefined();
+    expect(paramsOfCall(create, 6).tool_choice).toEqual({ type: "none" });
   });
 });

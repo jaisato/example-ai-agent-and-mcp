@@ -21,10 +21,7 @@ export function buildAgentCard(publicUrl: string): AgentCard {
         description:
           "Answer questions by searching the agent's MCP-hosted knowledge base and synthesising the result.",
         tags: ["qa", "knowledge-base", "mcp"],
-        examples: [
-          "What is the A2A protocol?",
-          "How do A2A and MCP fit together?",
-        ],
+        examples: ["What is the A2A protocol?", "How do A2A and MCP fit together?"],
       },
       {
         id: "kb.curate",

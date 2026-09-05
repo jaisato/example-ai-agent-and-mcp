@@ -19,9 +19,7 @@ export class McpToolClient {
   private transport?: StdioClientTransport;
   private toolsCache?: McpToolDescriptor[];
 
-  constructor(
-    private readonly opts: { command: string; args: string[]; logger: Logger },
-  ) {}
+  constructor(private readonly opts: { command: string; args: string[]; logger: Logger }) {}
 
   async start(): Promise<void> {
     this.transport = new StdioClientTransport({
@@ -30,10 +28,7 @@ export class McpToolClient {
       env: childEnv(process.env),
       stderr: "pipe",
     });
-    this.client = new Client(
-      { name: "knowledge-agent", version: "0.1.0" },
-      { capabilities: {} },
-    );
+    this.client = new Client({ name: "knowledge-agent", version: "0.1.0" }, { capabilities: {} });
     await this.client.connect(this.transport);
     this.opts.logger.info("MCP client connected");
 

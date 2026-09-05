@@ -13,8 +13,8 @@ describe("TaskStore.create", () => {
     expect(task.kind).toBe("task");
     expect(task.status.state).toBe("submitted");
     expect(task.history).toHaveLength(1);
-    expect(task.history[0].taskId).toBe(task.id);
-    expect(task.history[0].contextId).toBe(task.contextId);
+    expect(task.history[0]?.taskId).toBe(task.id);
+    expect(task.history[0]?.contextId).toBe(task.contextId);
   });
 
   it("generates a contextId when none is provided", () => {
@@ -49,9 +49,9 @@ describe("TaskStore lifecycle", () => {
     store.appendMessage(task.id, { messageId: "a1", role: "agent", parts: [] });
     const history = store.get(task.id)!.history;
     expect(history).toHaveLength(2);
-    expect(history[1].role).toBe("agent");
-    expect(history[1].taskId).toBe(task.id);
-    expect(history[1].contextId).toBe(task.contextId);
+    expect(history[1]?.role).toBe("agent");
+    expect(history[1]?.taskId).toBe(task.id);
+    expect(history[1]?.contextId).toBe(task.contextId);
   });
 
   it("sets artifacts", () => {
@@ -290,7 +290,12 @@ describe("TaskStore retention", () => {
 
   it("lets the size cap evict a stuck task once its grace period is over", () => {
     let clockValue = 0;
-    const store = new TaskStore({ maxTasks: 1, ttlMs: 0, activeGraceMs: 1_000, clock: () => clockValue });
+    const store = new TaskStore({
+      maxTasks: 1,
+      ttlMs: 0,
+      activeGraceMs: 1_000,
+      clock: () => clockValue,
+    });
     const stuck = store.create({ userMessage: userMessage() });
     store.setStatus(stuck.id, "working");
 

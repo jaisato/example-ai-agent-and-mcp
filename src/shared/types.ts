@@ -23,12 +23,7 @@ export interface Message {
 }
 
 export type TaskState =
-  | "submitted"
-  | "working"
-  | "input-required"
-  | "completed"
-  | "failed"
-  | "canceled";
+  "submitted" | "working" | "input-required" | "completed" | "failed" | "canceled";
 
 export interface TaskStatus {
   state: TaskState;

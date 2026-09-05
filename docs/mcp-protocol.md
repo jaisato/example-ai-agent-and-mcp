@@ -71,7 +71,7 @@ and passes them on every `messages.create` call.
 The server only declares `tools`. MCP also defines:
 
 - **Resources** — read-only blobs (files, DB rows) with URIs the LLM can
-  reference. Useful when the model should *cite* a source rather than rely on
+  reference. Useful when the model should _cite_ a source rather than rely on
   a tool round-trip.
 - **Prompts** — reusable prompt templates the host can invoke (e.g.
   "summarise this PR"). Handy for IDE integrations.

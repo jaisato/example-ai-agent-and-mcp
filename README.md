@@ -99,7 +99,7 @@ scripts/
 
 ## How the pieces fit
 
-1. **Discovery.** The agent publishes an *Agent Card* at
+1. **Discovery.** The agent publishes an _Agent Card_ at
    `GET /.well-known/agent.json` describing its skills, capabilities and the
    A2A endpoint URL. Any A2A-compatible client can read this and decide whether
    to talk to it.
@@ -119,14 +119,14 @@ scripts/
 
 ## Why these dependencies
 
-| Concern | Library | Why |
-|---|---|---|
-| MCP client + server | [`@modelcontextprotocol/sdk`](https://www.npmjs.com/package/@modelcontextprotocol/sdk) | Official SDK, handles framing, schema, lifecycle |
-| LLM | [`@anthropic-ai/sdk`](https://www.npmjs.com/package/@anthropic-ai/sdk) | First-class tool-use API matches MCP cleanly |
-| HTTP | `express` | Boring, well-known, minimal surface for JSON-RPC |
-| Schema | `zod` | MCP SDK consumes zod schemas for tool input validation |
-| Logging | `pino` + `pino-pretty` | Structured logs without overhead |
-| Dev runtime | `tsx` | Run TypeScript directly; easier to hack on |
+| Concern             | Library                                                                                | Why                                                    |
+| ------------------- | -------------------------------------------------------------------------------------- | ------------------------------------------------------ |
+| MCP client + server | [`@modelcontextprotocol/sdk`](https://www.npmjs.com/package/@modelcontextprotocol/sdk) | Official SDK, handles framing, schema, lifecycle       |
+| LLM                 | [`@anthropic-ai/sdk`](https://www.npmjs.com/package/@anthropic-ai/sdk)                 | First-class tool-use API matches MCP cleanly           |
+| HTTP                | `express`                                                                              | Boring, well-known, minimal surface for JSON-RPC       |
+| Schema              | `zod`                                                                                  | MCP SDK consumes zod schemas for tool input validation |
+| Logging             | `pino` + `pino-pretty`                                                                 | Structured logs without overhead                       |
+| Dev runtime         | `tsx`                                                                                  | Run TypeScript directly; easier to hack on             |
 
 A2A is implemented by hand (≈100 lines) because the spec is small and the
 educational value of seeing the JSON-RPC layer is the whole point.
@@ -155,6 +155,7 @@ educational value of seeing the JSON-RPC layer is the whole point.
   - `A2A_MAX_INPUT_CHARS` — reject oversized user messages.
 
   Error responses to clients are generic; full details are logged server-side.
+
 - **Bounded task retention.** `TaskStore` keeps tasks in memory, and each one
   holds its full message history plus the artifacts — the model answer and every
   tool result. Retaining them indefinitely is a leak on any long-lived process
@@ -179,10 +180,11 @@ educational value of seeing the JSON-RPC layer is the whole point.
   reach a terminal state. A production deployment would move
   this to Redis or a database, where retention is the store's problem rather than
   the process's.
+
 - **MCP transport.** stdio is the simplest transport, ideal when the MCP
   server runs alongside the agent. For remote MCP servers swap
   `StdioClientTransport` for `SSEClientTransport` or `StreamableHTTPClientTransport`.
-- **Multi-agent.** Because the agent itself speaks A2A, a *second* agent can
+- **Multi-agent.** Because the agent itself speaks A2A, a _second_ agent can
   consume it just like the CLI client does — that's the composability story.
 
 ---

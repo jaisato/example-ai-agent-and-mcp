@@ -122,9 +122,7 @@ describe("KnowledgeBase.add", () => {
     const path = join(dir, "kb.json");
     const kb = await KnowledgeBase.open(path);
     await Promise.all(
-      Array.from({ length: 5 }, (_, i) =>
-        kb.add({ title: `note-${i}`, body: "b" }),
-      ),
+      Array.from({ length: 5 }, (_, i) => kb.add({ title: `note-${i}`, body: "b" })),
     );
     const reopened = await KnowledgeBase.open(path);
     // 3 seed notes + 5 added.

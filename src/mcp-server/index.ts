@@ -31,12 +31,10 @@ async function main() {
       query: z.string().min(1).describe("Free-text query, e.g. 'how does A2A discover agents'."),
       limit: z.number().int().min(1).max(20).optional().describe("Max results (default 5)."),
     },
-    async ({ query, limit }) => {
+    ({ query, limit }) => {
       const hits = kb.search(query, limit);
       return {
-        content: [
-          { type: "text", text: hits.length ? formatNotes(hits) : "No matching notes." },
-        ],
+        content: [{ type: "text", text: hits.length ? formatNotes(hits) : "No matching notes." }],
       };
     },
   );
@@ -57,19 +55,12 @@ async function main() {
     },
   );
 
-  server.tool(
-    "kb_list",
-    "List every note currently in the knowledge base.",
-    {},
-    async () => {
-      const all = kb.list();
-      return {
-        content: [
-          { type: "text", text: all.length ? formatNotes(all) : "Knowledge base is empty." },
-        ],
-      };
-    },
-  );
+  server.tool("kb_list", "List every note currently in the knowledge base.", {}, () => {
+    const all = kb.list();
+    return {
+      content: [{ type: "text", text: all.length ? formatNotes(all) : "Knowledge base is empty." }],
+    };
+  });
 
   const transport = new StdioServerTransport();
   await server.connect(transport);
@@ -80,10 +71,7 @@ async function main() {
 
 function formatNotes(notes: Note[]): string {
   return notes
-    .map(
-      (n, i) =>
-        `${i + 1}. ${n.title}  [${n.tags.join(", ") || "no tags"}]\n   ${n.body}`,
-    )
+    .map((n, i) => `${i + 1}. ${n.title}  [${n.tags.join(", ") || "no tags"}]\n   ${n.body}`)
     .join("\n\n");
 }
 
@@ -93,7 +81,7 @@ process.on("unhandledRejection", (reason) => {
   process.exit(1);
 });
 process.on("uncaughtException", (err) => {
-  process.stderr.write(`[kb-mcp-server] uncaughtException: ${(err as Error).stack ?? err}\n`);
+  process.stderr.write(`[kb-mcp-server] uncaughtException: ${err.stack ?? err.message}\n`);
   process.exit(1);
 });
 

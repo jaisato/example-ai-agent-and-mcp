@@ -5,7 +5,7 @@
   "description": "Example: a custom AI agent that exposes the A2A protocol and consumes an MCP server.",
   "type": "module",
   "engines": {
-    "node": ">=20.10"
+    "node": ">=22"
   },
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
@@ -51,5 +51,12 @@
   },
   "overrides": {
     "esbuild": "^0.28.2"
-  }
+  },
+  "//": [
+    "overrides.esbuild: tsx (and vitest, via vite) declare esbuild ranges that still",
+    "resolve to releases covered by a security advisory, so `npm audit` flagged them",
+    "even though this project never runs esbuild's dev server. The override forces",
+    "the patched line for every dependant. Remove it once `npm ls esbuild` shows all",
+    "dependants requiring a patched release on their own."
+  ]
 }

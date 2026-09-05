@@ -34,10 +34,16 @@
 1. **Client** GETs `/.well-known/agent.json`, picks the URL, then POSTs:
    ```json
    {
-     "jsonrpc": "2.0", "id": "abc", "method": "message/send",
-     "params": { "message": { "role": "user",
-                              "messageId": "m-1",
-                              "parts": [{ "kind": "text", "text": "..." }] } }
+     "jsonrpc": "2.0",
+     "id": "abc",
+     "method": "message/send",
+     "params": {
+       "message": {
+         "role": "user",
+         "messageId": "m-1",
+         "parts": [{ "kind": "text", "text": "..." }]
+       }
+     }
    }
    ```
 2. **`server.ts`** validates the envelope, extracts the user text, asks
@@ -62,9 +68,9 @@
 
 ## Why two boundaries (A2A and MCP)?
 
-- **A2A** is the *outward* contract: how this agent talks to other systems
+- **A2A** is the _outward_ contract: how this agent talks to other systems
   (other agents, UIs, CLIs). It says nothing about how the agent thinks.
-- **MCP** is the *inward* contract: how this agent talks to its tools and
+- **MCP** is the _inward_ contract: how this agent talks to its tools and
   knowledge sources. It says nothing about who the caller is.
 
 Keeping them separate means:
@@ -85,10 +91,10 @@ Keeping them separate means:
 
 ## Transport choices
 
-| Boundary | Transport implemented | Other options |
-|---|---|---|
+| Boundary             | Transport implemented   | Other options                                            |
+| -------------------- | ----------------------- | -------------------------------------------------------- |
 | Client ↔ Agent (A2A) | HTTP/JSON-RPC, blocking | SSE for `message/stream`, websockets, push notifications |
-| Agent ↔ MCP server | stdio (child process) | SSE, Streamable HTTP — required for remote MCP servers |
+| Agent ↔ MCP server   | stdio (child process)   | SSE, Streamable HTTP — required for remote MCP servers   |
 
 stdio was chosen for simplicity: the MCP server runs in the same repo and is
 spawned with `node --import tsx src/mcp-server/index.ts`, avoiding the need
@@ -98,7 +104,7 @@ for a second deployment.
 
 - **Tool error.** The MCP `callTool` rejects → the executor returns a
   `tool_result` with `is_error: true`. Claude sees the error and can retry or
-  apologise. The task still completes successfully (the *agent* didn't fail,
+  apologise. The task still completes successfully (the _agent_ didn't fail,
   only one tool call did).
 - **Tool-use loop runaway.** Capped at `MAX_TOOL_TURNS = 6` in
   `executor.ts`. Exceeding the cap fails the task with a clear error.

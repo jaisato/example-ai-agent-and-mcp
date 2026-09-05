@@ -20,7 +20,7 @@ describe("collectText", () => {
 
 describe("childEnv", () => {
   it("keeps only string-valued entries", () => {
-    const out = childEnv({ PATH: "/bin", HOME: undefined, LOG_LEVEL: "debug" } as NodeJS.ProcessEnv, [
+    const out = childEnv({ PATH: "/bin", HOME: undefined, LOG_LEVEL: "debug" }, [
       "PATH",
       "HOME",
       "LOG_LEVEL",
@@ -35,7 +35,7 @@ describe("childEnv", () => {
       AWS_SECRET_ACCESS_KEY: "aws-secret",
       MCP_KB_PATH: "/data/kb.json",
       PATH: "/usr/bin",
-    } as NodeJS.ProcessEnv);
+    });
 
     expect(out).not.toHaveProperty("ANTHROPIC_API_KEY");
     expect(out).not.toHaveProperty("A2A_AUTH_TOKEN");
@@ -50,7 +50,7 @@ describe("childEnv", () => {
       NODE_ENV: "production",
       PATH: "/usr/bin",
       ANTHROPIC_API_KEY: "sk-secret",
-    } as NodeJS.ProcessEnv);
+    });
 
     expect(out).toEqual({
       MCP_KB_PATH: "/data/kb.json",

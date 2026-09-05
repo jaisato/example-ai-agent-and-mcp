@@ -62,10 +62,7 @@ export class AgentExecutor {
         messages,
       });
 
-      this.logger.debug(
-        { stop_reason: response.stop_reason, turn },
-        "Claude response",
-      );
+      this.logger.debug({ stop_reason: response.stop_reason, turn }, "Claude response");
 
       messages.push({ role: "assistant", content: response.content });
 
@@ -73,9 +70,7 @@ export class AgentExecutor {
         return { text: extractText(response.content), toolCalls };
       }
 
-      const toolUses = response.content.filter(
-        (b): b is ToolUseBlock => b.type === "tool_use",
-      );
+      const toolUses = response.content.filter((b): b is ToolUseBlock => b.type === "tool_use");
       const toolResults = [];
       for (const use of toolUses) {
         const args = (use.input as Record<string, unknown>) ?? {};
