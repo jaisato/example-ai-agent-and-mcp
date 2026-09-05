@@ -36,22 +36,31 @@ agent code (tool listing, tool calls) stays the same.
 
 ## Tool definitions
 
-`McpServer.tool` registers a tool with a zod schema; the SDK validates inputs
-and exposes the JSON schema through `tools/list`:
+`McpServer.registerTool` registers a tool with a zod schema; the SDK validates
+inputs and exposes the JSON schema (plus title and annotations) through
+`tools/list`:
 
 ```ts
-server.tool(
+server.registerTool(
   "kb_search",
-  "Search the knowledge base for notes matching a free-text query.",
   {
-    query: z.string().min(1).describe("Free-text query."),
-    limit: z.number().int().min(1).max(20).optional(),
+    title: "Search notes",
+    description: "Search the knowledge base for notes matching a free-text query.",
+    inputSchema: {
+      query: z.string().min(1).max(500).describe("Free-text query."),
+      limit: z.number().int().min(1).max(20).optional(),
+    },
+    annotations: { readOnlyHint: true },
   },
-  async ({ query, limit }) => ({
+  ({ query, limit }) => ({
     content: [{ type: "text", text: formatNotes(kb.search(query, limit)) }],
   }),
 );
 ```
+
+A tool that throws — a store cap, an unwritable file — comes back to the caller
+as a result with `isError: true`, which the agent hands to the model as a
+`tool_result` error rather than failing the task.
 
 The agent fetches the descriptors, maps them onto Anthropic's `Tool` shape,
 and passes them on every `messages.create` call.

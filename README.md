@@ -7,8 +7,9 @@ Node.js** that:
   Agent Card discovery), and
 - consumes tools from an **MCP server** (Model Context Protocol) over stdio.
 
-It is intentionally small (≈600 lines of TypeScript) so the protocol wiring is
-visible end-to-end without a framework hiding the moving parts.
+It is intentionally small — a handful of files per role and no framework — so
+the protocol wiring is visible end-to-end without anything hiding the moving
+parts.
 
 ```
 ┌────────────┐  A2A / JSON-RPC   ┌──────────────────┐  MCP / stdio   ┌──────────────┐
@@ -47,23 +48,48 @@ End-to-end demo (boots, queries, tears down):
 npm run demo
 ```
 
+### Docker
+
+```bash
+docker build -t knowledge-agent .
+docker run --init --rm -p 4000:4000 \
+  -e ANTHROPIC_API_KEY=sk-ant-... \
+  -v knowledge-agent-data:/app/data \
+  knowledge-agent
+```
+
+The image runs as the unprivileged `node` user, keeps the knowledge base under
+`/app/data` (mount a volume to keep notes across runs) and declares a
+`HEALTHCHECK` against `/readyz`. Pass `--init`: the agent spawns the MCP server
+as a child process, and PID 1 has to reap it and forward signals for a clean
+shutdown.
+
 ---
 
 ## Testing & quality
 
 ```bash
-npm run typecheck      # tsc --noEmit (covers source + tests)
-npm run lint           # eslint (flat config)
+npm run typecheck      # tsc --noEmit (source, tests and the tool configs)
+npm run lint           # eslint, type-aware rules (flat config)
+npm run format:check   # prettier (npm run format to fix)
 npm test               # vitest unit suite
-npm run test:coverage  # vitest with a V8 coverage report
+npm run test:coverage  # vitest with a V8 coverage report; fails under the thresholds
 npm run build          # emit dist/ (production code only, no tests)
 ```
 
-The unit suite (`vitest`) covers the knowledge-base store (ranking, persistence,
-corrupt-file fallback), the task lifecycle, the Claude tool-use loop (via injected
-test doubles), and the A2A JSON-RPC surface (via `supertest`, including the
-flag-gated auth). CI runs typecheck → lint → tests → build on every push and PR
-(`.github/workflows/ci.yml`).
+The suite (`vitest`) covers the knowledge-base store (ranking, atomic
+persistence, corrupt-file backup, caps), the task lifecycle and its state
+machine, the Claude tool-use loop and every `stop_reason` (via injected test
+doubles), the MCP client's reconnect and shutdown paths, the MCP server's tools
+end to end over an in-memory transport, the A2A JSON-RPC surface (via
+`supertest`: envelope rules, batches, auth, rate limiting, CORS, readiness), the
+CLI client, graceful shutdown against a live HTTP server, and both bootstraps.
+Coverage floors are enforced (`vitest.config.ts`: 85% lines/statements/functions,
+75% branches).
+
+CI (`.github/workflows/ci.yml`) runs typecheck → lint → format check → tests
+with coverage → build on Node 22 and 24, `npm audit --audit-level=high`, and
+builds the Docker image and smoke-tests that it boots (`/readyz`).
 
 ---
 
@@ -71,22 +97,25 @@ flag-gated auth). CI runs typecheck → lint → tests → build on every push a
 
 ```
 src/
-├── shared/             # protocol types + logger shared by all entrypoints
+├── shared/             # protocol types + helpers shared by all entrypoints
+│   ├── env.ts          # numberEnv / trustProxyEnv: safe env parsing
 │   ├── logger.ts
+│   ├── main.ts         # isDirectRun: run a bootstrap only when executed directly
 │   └── types.ts        # A2A: Message, Task, AgentCard, JSON-RPC envelopes
 ├── mcp-server/         # MCP server (stdio transport, knowledge-base tools)
-│   ├── index.ts        # registers tools and connects StdioServerTransport
-│   └── store.ts        # KnowledgeBase: tiny JSON-on-disk store
+│   ├── index.ts        # createKbServer (registerTool x3) + main (transport)
+│   └── store.ts        # KnowledgeBase: tiny JSON-on-disk store, atomic writes
 ├── agent/              # the A2A agent itself
-│   ├── index.ts        # bootstrap: env, MCP child process, HTTP server
-│   ├── server.ts       # Express + JSON-RPC routing for A2A
+│   ├── index.ts        # startAgent: env, MCP child process, HTTP server, signals
+│   ├── server.ts       # Express + JSON-RPC 2.0 routing for A2A
 │   ├── agent-card.ts   # /.well-known/agent.json
 │   ├── executor.ts     # Claude tool-use loop, MCP tools as Anthropic tools
-│   ├── mcp-client.ts   # MCP SDK client wrapper (spawns + listTools + callTool)
-│   └── task-store.ts   # in-memory task lifecycle (submitted → working → ...)
+│   ├── mcp-client.ts   # MCP SDK client wrapper (spawn, reconnect, listTools, callTool)
+│   ├── task-store.ts   # in-memory task lifecycle + state machine + retention
+│   └── shutdown.ts     # idempotent, bounded graceful shutdown
 ├── client/             # CLI A2A client (fetches Agent Card, calls message/send)
 │   └── index.ts
-└── ...
+└── **/*.test.ts        # vitest suites next to the code they cover
 docs/
 ├── architecture.md     # request lifecycle, design choices, scaling notes
 ├── a2a-protocol.md     # what A2A is, what's implemented here
@@ -110,7 +139,10 @@ scripts/
    list of MCP tools advertised by the MCP server. When Claude returns
    `stop_reason: "tool_use"` the executor invokes the tool through the MCP
    client and feeds the result back. The loop continues until Claude returns a
-   final text answer.
+   final text answer (`end_turn`), resuming a `pause_turn`, reporting a
+   `refusal`, and flagging an answer cut short by `max_tokens` as truncated.
+   After `A2A_MAX_TOOL_TURNS` rounds (default 6) it asks for a final answer
+   with tool use disabled.
 4. **Reply.** The agent appends the assistant message to the task history,
    attaches an artifact (final text + record of tool calls) and transitions the
    task to `completed`. The Task is the JSON-RPC result.
@@ -128,8 +160,11 @@ scripts/
 | Logging             | `pino` + `pino-pretty`                                                                 | Structured logs without overhead                       |
 | Dev runtime         | `tsx`                                                                                  | Run TypeScript directly; easier to hack on             |
 
-A2A is implemented by hand (≈100 lines) because the spec is small and the
-educational value of seeing the JSON-RPC layer is the whole point.
+A2A is implemented by hand (one Express file, `agent/server.ts`) because the
+spec is small and the educational value of seeing the JSON-RPC layer is the
+whole point. The envelope rules — notifications, batches, `id` and `params`
+validation — and the HTTP status policy are described in
+[`docs/a2a-protocol.md`](docs/a2a-protocol.md).
 
 ---
 
@@ -147,14 +182,26 @@ educational value of seeing the JSON-RPC layer is the whole point.
   implemented but **off by default** so the example runs with zero config; flip
   them on with environment variables (see `.env.example`):
   - `A2A_AUTH_TOKEN` — require `Authorization: Bearer <token>` on the JSON-RPC
-    endpoint (discovery and `/healthz` stay public). The bundled CLI client sends
-    it automatically from the same env var, or via a flag:
-    `npm run client -- --token <token> "..."`.
+    endpoint (discovery, `/healthz` and `/readyz` stay public); the Agent Card
+    then advertises the scheme under `securitySchemes`. The bundled CLI client
+    sends the token automatically from the same env var, or via a flag:
+    `npm run client -- --token <token> "..."` — and only to the origin named by
+    `--agent`, never to a card `url` that points elsewhere.
   - `A2A_ALLOWED_ORIGINS` — comma-separated CORS allow-list.
-  - `A2A_RATE_LIMIT` (+ `A2A_RATE_LIMIT_WINDOW_MS`) — per-window request cap.
-  - `A2A_MAX_INPUT_CHARS` — reject oversized user messages.
+  - `A2A_RATE_LIMIT` (+ `A2A_RATE_LIMIT_WINDOW_MS`) — per-window request cap,
+    answered 429 with `Retry-After`. Set `A2A_TRUST_PROXY` when a reverse proxy
+    sits in front, so the limiter keys on the real client address.
+  - `A2A_MAX_INPUT_CHARS` — reject a user message whose JSON serialisation
+    (text and data parts alike) exceeds the cap; `A2A_MAX_PARTS` and
+    `A2A_MAX_BATCH` cap the parts per message and the calls per JSON-RPC batch.
 
-  Error responses to clients are generic; full details are logged server-side.
+  Auth and rate limiting run before the body is parsed. Error responses to
+  clients are generic; full details are logged server-side.
+
+- **Health.** `GET /healthz` is liveness (the process answers). `GET /readyz` is
+  readiness: it answers 503 while the MCP child is not connected, so a load
+  balancer or orchestrator stops routing to a replica whose tools are down
+  while the agent reconnects.
 
 - **Bounded task retention.** `TaskStore` keeps tasks in memory, and each one
   holds its full message history plus the artifacts — the model answer and every
@@ -197,9 +244,17 @@ educational value of seeing the JSON-RPC layer is the whole point.
   backoff (0.5 s doubling up to 30 s). The child's stderr is logged line by
   line at `warn`.
 
+- **Graceful shutdown.** `SIGTERM`/`SIGINT` stop the listener, let requests in
+  flight finish, stop the MCP child and exit 0. A repeated signal joins the
+  shutdown in progress; past `A2A_SHUTDOWN_TIMEOUT_MS` (default 10 s) the
+  remaining connections are closed and the process exits 1.
 - **MCP transport.** stdio is the simplest transport, ideal when the MCP
   server runs alongside the agent. For remote MCP servers swap
   `StdioClientTransport` for `SSEClientTransport` or `StreamableHTTPClientTransport`.
+- **Knowledge base caps.** The MCP server's store refuses to grow past
+  `MCP_KB_MAX_NOTES` notes or accept a note over `MCP_KB_MAX_NOTE_CHARS`
+  characters, so a model that keeps calling `kb_add` cannot grow the process
+  without bound.
 - **Multi-agent.** Because the agent itself speaks A2A, a _second_ agent can
   consume it just like the CLI client does — that's the composability story.
 

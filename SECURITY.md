@@ -18,8 +18,16 @@ acknowledge reports within a few business days.
 
 ## Scope notes
 
-- Secrets (`ANTHROPIC_API_KEY`) are read from the environment / `.env` and are
-  never logged.
+- Secrets (`ANTHROPIC_API_KEY`, `A2A_AUTH_TOKEN`) are read from the
+  environment / `.env` and are never logged. Tool arguments, which can carry
+  whatever a user typed, are logged at `debug` only.
 - The MCP server runs as a child process over stdio; it does not open a network
-  port of its own.
-- Dependencies are checked with `npm audit`; run `npm audit fix` after updates.
+  port of its own, and it receives only the environment variables it needs
+  (an allow-list), not the agent's credentials.
+- The CLI client sends its bearer token only to the origin named by `--agent`,
+  never to an Agent Card `url` pointing somewhere else.
+- Authentication and rate limiting run before request bodies are parsed; body
+  size, message size, part count and batch size are all capped.
+- Dependencies are audited in CI on every push with
+  `npm audit --audit-level=high` (moderate advisories are reported but do not
+  fail the build). Run `npm audit` locally after updating dependencies.

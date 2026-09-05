@@ -81,13 +81,18 @@ Keeping them separate means:
 
 ## State and persistence
 
-- `TaskStore` is an in-memory `Map<string, Task>`. Tasks are not durable across
-  restarts. Replace with a database (e.g. Postgres/JSONB) and add a TTL job
-  for production.
+- `TaskStore` is an in-memory `Map<string, Task>` with bounded retention
+  (`A2A_MAX_TASKS`, `A2A_TASK_TTL_MS`) and an explicit state machine:
+  `submitted → working → completed | failed | canceled`, with
+  `input-required` resumable and no exit from a terminal state. Tasks are not
+  durable across restarts. Replace with a database (e.g. Postgres/JSONB) for
+  production.
 - The MCP server's knowledge base writes JSON to `MCP_KB_PATH` if set,
-  otherwise it lives in process memory. For real usage, back it with a vector
-  store (e.g. pgvector, Qdrant) and turn `kb_search` into a hybrid retrieval
-  call.
+  otherwise it lives in process memory. Writes are atomic (temp file + rename),
+  a note is committed to memory only once it is on disk, and a file that fails
+  validation is moved aside rather than overwritten. For real usage, back it
+  with a vector store (e.g. pgvector, Qdrant) and turn `kb_search` into a
+  hybrid retrieval call.
 
 ## Transport choices
 
@@ -103,16 +108,33 @@ for a second deployment.
 ## Failure modes
 
 - **Tool error.** The MCP `callTool` rejects → the executor returns a
-  `tool_result` with `is_error: true`. Claude sees the error and can retry or
+  `tool_result` with `is_error: true` (never empty: an error without a message
+  becomes `"tool call failed"`). Claude sees the error and can retry or
   apologise. The task still completes successfully (the _agent_ didn't fail,
   only one tool call did).
-- **Tool-use loop runaway.** Capped at `MAX_TOOL_TURNS = 6` in
-  `executor.ts`. Exceeding the cap fails the task with a clear error.
-- **MCP child crash.** The agent surfaces stderr from the child via the logger.
-  In production you'd add a supervisor (auto-restart, health checks) around
-  `McpToolClient`.
+- **Tool-use loop runaway.** Capped at `A2A_MAX_TOOL_TURNS` (default 6). When
+  the cap is reached the executor makes one more call with
+  `tool_choice: "none"`, so Claude must answer with what it has; the task
+  completes rather than failing.
+- **Model stop reasons.** `max_tokens` (or a context-window overflow) returns
+  the partial text with `truncated: true` in the answer artifact, or a
+  placeholder when nothing was produced; `refusal` is reported as such;
+  `pause_turn` is resumed by re-sending the history; a `tool_use` stop with no
+  tool blocks is treated as the answer instead of sending an empty user turn.
+- **Hung upstream.** Every model call carries a per-attempt timeout and retry
+  count (`ANTHROPIC_TIMEOUT_MS`, `ANTHROPIC_MAX_RETRIES`), and the whole run —
+  model turns and tool calls — shares one deadline (`A2A_EXECUTOR_TIMEOUT_MS`).
+  Past it the task ends `failed` with a message that says it timed out.
+- **MCP child crash.** The client notices the connection closing: it marks
+  itself unhealthy (`/readyz` → 503), drops the cached tool list, fails tool
+  calls fast with `McpUnavailableError`, and reconnects with exponential
+  backoff. The child's stderr is logged line by line at `warn`.
 - **LLM error.** Bubbles up; `server.ts` transitions the task to `failed`
-  with the error message attached.
+  with a generic status message; the real error is logged, never echoed.
+- **Task evicted mid-flight.** Retention never evicts an unfinished task while
+  its grace period lasts (and never at all with `A2A_ACTIVE_TASK_GRACE_MS=0`).
+  Should it happen, the caller still receives the outcome; only `tasks/get` no
+  longer finds the task.
 
 ## Scaling
 
