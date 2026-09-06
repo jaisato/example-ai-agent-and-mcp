@@ -680,6 +680,22 @@ async function handleMessageStream(
     ctx.runs.abort(task.id, "client disconnected");
   });
 
+  // Ends the stream on a failure, and stays on the stream to do it. failTask
+  // rethrows when the store still holds the task and simply would not write,
+  // and by here the response is committed to SSE: an exception out of this
+  // handler reaches express with the headers long sent, so it could answer
+  // nothing and the client would be left holding an open stream that never
+  // ends. The error envelope goes down the stream instead, which is a line the
+  // client is already reading.
+  const endWith = (err: unknown) => {
+    try {
+      emit(statusUpdate(failTask(ctx, task, err), true));
+    } catch (storeErr) {
+      ctx.logger.error({ err: storeErr, taskId: task.id }, "could not record the task outcome");
+      sse.send(rpcError(id, -32603, "Internal error"));
+    }
+  };
+
   try {
     const working = ctx.tasks.setStatus(task.id, "working");
     emit(statusUpdate(working, false));
@@ -717,7 +733,7 @@ async function handleMessageStream(
         logger: ctx.logger,
       });
     } catch (err) {
-      emit(statusUpdate(failTask(ctx, task, err), true));
+      endWith(err);
       return;
     }
     let done: { task: Task; artifact: Artifact };
@@ -726,7 +742,7 @@ async function handleMessageStream(
     } catch (err) {
       // The store would not record the answer. The stream is open, so the
       // client hears about it the same way it hears about an executor failure.
-      emit(statusUpdate(failTask(ctx, task, err), true));
+      endWith(err);
       return;
     }
     if (done.task.status.state === "completed") emit(artifactFinal(done.task, done.artifact));
@@ -871,10 +887,25 @@ function failTask(ctx: { tasks: TaskStore; logger: Logger }, task: Task, err: un
     const stored = ctx.tasks.get(task.id);
     if (stored && TERMINAL_STATES.has(stored.status.state)) return stored;
 
-    // Otherwise the task was evicted mid-flight (see completeTask). Answer from
-    // the copy we hold instead of turning a reported failure into an internal error.
-    ctx.logger.warn({ err: storeErr, taskId: task.id }, "task evicted while in flight");
-    return { ...task, status: { state, timestamp: nowIso(), message: statusMessage } };
+    // Retention swept the task while the executor ran (see completeTask). The
+    // failure is real and `tasks/get` will not serve it, so hand back a
+    // detached copy rather than turn a reported failure into an internal error.
+    if (storeErr instanceof UnknownTask || !stored) {
+      ctx.logger.warn({ err: storeErr, taskId: task.id }, "task evicted while in flight");
+      return { ...task, status: { state, timestamp: nowIso(), message: statusMessage } };
+    }
+
+    // Anything else is the store refusing to write - a full disk, a locked
+    // SQLite file - and it still holds the task, unfinished. Answering `failed`
+    // from a copy would hand the client a terminal state no later `tasks/get`
+    // agrees with, for a task nothing will ever move out of `working`. The same
+    // rule completeTask follows for the same reason: let it travel as the
+    // failure it is.
+    ctx.logger.error(
+      { err: storeErr, taskId: task.id, state: stored.status.state },
+      "could not record the task outcome",
+    );
+    throw storeErr;
   }
 }
 

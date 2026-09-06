@@ -38,6 +38,29 @@ export const DEFAULT_LIST_PAGE = 20;
 /** The most it will return however large a limit is asked for. */
 export const MAX_LIST_PAGE = 50;
 
+/**
+ * Notes `resources/list` will name in one answer.
+ *
+ * That request has no page in it - the MCP SDK's template listing takes no
+ * cursor and drops a `nextCursor` if one is returned - so the only bound
+ * available is this one, and without it the answer was every note the store
+ * serves. With the shipped caps that is MCP_KB_MAX_NOTES of them, each holding
+ * up to MCP_KB_MAX_NOTE_CHARS of title and tags: 10,000 x 20,000 characters, a
+ * frame two orders of magnitude past the 10 MiB a stdio transport will carry,
+ * for a request a client makes on connect without being asked. Nothing is
+ * unreachable behind it: kb_search finds any note, kb_list pages through all of
+ * them, and every one is readable at kb://notes/<id> whether it was named here
+ * or not.
+ */
+export const MAX_LISTED_RESOURCES = 500;
+
+/**
+ * Longest name or description one listing entry carries. A title alone can be
+ * the whole of a note's character budget, and a listing is a menu: 500 of these
+ * is a few hundred kilobytes, which is the point.
+ */
+export const MAX_LISTED_TEXT = 200;
+
 /** The URI a note is addressable at, and cited by. */
 export function noteUri(id: string): string {
   return `kb://notes/${id}`;
@@ -49,8 +72,18 @@ const noteId = z
   .max(100)
   .describe("The note's id, as returned by kb_add or kb_list.");
 
-/** Registers the knowledge-base tools on a fresh McpServer bound to `kb`. */
-export function createKbServer(kb: KnowledgeBase): McpServer {
+/**
+ * Registers the knowledge-base tools on a fresh McpServer bound to `kb`.
+ *
+ * `warn` is where the server says something an operator should know but a
+ * client cannot be told through the protocol - a listing that had to be cut
+ * short, so far. It defaults to doing nothing so a caller that has no sink
+ * (every test here) is not made to invent one; main() passes its stderr one.
+ */
+export function createKbServer(
+  kb: KnowledgeBase,
+  warn: (line: string) => void = () => {},
+): McpServer {
   const server = new McpServer(
     { name: "kb-mcp-server", version: "0.1.0" },
     { capabilities: { tools: {}, resources: {} } },
@@ -224,14 +257,30 @@ export function createKbServer(kb: KnowledgeBase): McpServer {
   server.registerResource(
     "note",
     new ResourceTemplate("kb://notes/{id}", {
-      list: () => ({
-        resources: kb.list().map((note) => ({
-          uri: noteUri(note.id),
-          name: note.title,
-          description: note.tags.length ? `Tags: ${note.tags.join(", ")}` : undefined,
-          mimeType: "text/plain",
-        })),
-      }),
+      // Bounded in both directions: how many notes are named, and how much of
+      // each. See MAX_LISTED_RESOURCES - this answer has no page to ask for, so
+      // the cap is the only thing between a large knowledge base and a frame no
+      // stdio transport will carry.
+      list: () => {
+        const listed = kb.page(0, MAX_LISTED_RESOURCES);
+        const total = kb.count();
+
+        if (total > listed.length) {
+          warn(
+            `[kb-mcp-server] resources/list names ${listed.length} of ${total} notes; ` +
+              "the rest are reachable through kb_search, kb_list and kb://notes/<id>.",
+          );
+        }
+
+        return {
+          resources: listed.map((note) => ({
+            uri: noteUri(note.id),
+            name: clip(note.title),
+            description: note.tags.length ? clip(`Tags: ${note.tags.join(", ")}`) : undefined,
+            mimeType: "text/plain",
+          })),
+        };
+      },
     }),
     {
       title: "Knowledge base note",
@@ -249,6 +298,19 @@ export function createKbServer(kb: KnowledgeBase): McpServer {
   );
 
   return server;
+}
+
+/**
+ * `text`, shortened to what a listing entry may carry, with an ellipsis where
+ * it was cut. Sliced by code point rather than by UTF-16 unit, so the cut never
+ * lands inside a surrogate pair and leaves half a character behind.
+ */
+function clip(text: string): string {
+  const points = Array.from(text);
+
+  return points.length <= MAX_LISTED_TEXT
+    ? text
+    : `${points.slice(0, MAX_LISTED_TEXT - 1).join("")}…`;
 }
 
 /** A tool result that reports a failure the model can read and act on. */
@@ -289,7 +351,7 @@ export async function main(deps: McpServerDeps = {}): Promise<McpServer> {
     maxNotes: numberEnv(env.MCP_KB_MAX_NOTES, DEFAULT_MAX_NOTES),
     maxNoteChars: numberEnv(env.MCP_KB_MAX_NOTE_CHARS, DEFAULT_MAX_NOTE_CHARS),
   });
-  const server = createKbServer(kb);
+  const server = createKbServer(kb, diagnostic);
   const transport = deps.createTransport ? deps.createTransport() : new StdioServerTransport();
   await server.connect(transport);
   // Stay alive; the transport drives the event loop. Logging to stdout here

@@ -5,7 +5,15 @@ import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { createKbServer, DEFAULT_LIST_PAGE, main, MAX_LIST_PAGE, noteUri } from "./index.js";
+import {
+  createKbServer,
+  DEFAULT_LIST_PAGE,
+  main,
+  MAX_LIST_PAGE,
+  MAX_LISTED_RESOURCES,
+  MAX_LISTED_TEXT,
+  noteUri,
+} from "./index.js";
 import { DEFAULT_MAX_NOTE_CHARS, KnowledgeBase } from "./store.js";
 import { collectText } from "../agent/mcp-client.js";
 
@@ -295,6 +303,67 @@ describe("kb://notes resources", () => {
       mimeType: "text/plain",
       description: `Tags: ${first?.tags.join(", ")}`,
     });
+  });
+
+  /**
+   * `resources/list` carries no page - the SDK's template listing takes no
+   * cursor and drops a `nextCursor` - so the cap is the only bound there is.
+   * Unbounded, a store at MCP_KB_MAX_NOTES answered with every note's title and
+   * tags in one frame, which a stdio transport will not carry, for a request a
+   * client makes on connect.
+   */
+  it("names at most MAX_LISTED_RESOURCES notes and says so on stderr", async () => {
+    const kb = await KnowledgeBase.open();
+    const before = kb.count();
+    for (let i = 0; i < MAX_LISTED_RESOURCES + 5 - before; i += 1) {
+      await kb.add({ title: `note ${i}`, body: "b" });
+    }
+    const warnings: string[] = [];
+    const client = await connect(createKbServer(kb, (line) => warnings.push(line)));
+
+    const { resources } = await client.listResources();
+
+    expect(kb.count()).toBe(MAX_LISTED_RESOURCES + 5);
+    expect(resources).toHaveLength(MAX_LISTED_RESOURCES);
+    expect(warnings.join("\n")).toMatch(
+      new RegExp(`names ${MAX_LISTED_RESOURCES} of ${MAX_LISTED_RESOURCES + 5} notes`),
+    );
+    // Everything held back is still addressable, which is what makes the cap a
+    // cap and not a loss.
+    const held = kb.page(MAX_LISTED_RESOURCES, 1)[0];
+    const { contents } = await client.readResource({ uri: noteUri(held?.id ?? "") });
+    expect(contents).toHaveLength(1);
+  });
+
+  /**
+   * A title alone can be the whole of a note's character budget, and a listing
+   * is a menu: 500 entries of 20,000 characters is the same frame by another
+   * route.
+   */
+  it("shortens a title and a tag list too long for a listing", async () => {
+    const kb = await KnowledgeBase.open();
+    const note = await kb.add({ title: "T".repeat(1_000), body: "b", tags: ["g".repeat(1_000)] });
+    const client = await connect(createKbServer(kb));
+
+    const { resources } = await client.listResources();
+    const listed = resources.find((r) => r.uri === noteUri(note.id));
+
+    expect(listed?.name).toHaveLength(MAX_LISTED_TEXT);
+    expect(listed?.name).toMatch(/…$/);
+    expect(String(listed?.description)).toHaveLength(MAX_LISTED_TEXT);
+  });
+
+  /** And the cut lands between characters, not inside one. */
+  it("shortens by code point, so an emoji is never left half written", async () => {
+    const kb = await KnowledgeBase.open();
+    const note = await kb.add({ title: "🙂".repeat(MAX_LISTED_TEXT + 10), body: "b" });
+    const client = await connect(createKbServer(kb));
+
+    const { resources } = await client.listResources();
+    const name = String(resources.find((r) => r.uri === noteUri(note.id))?.name);
+
+    expect(Array.from(name)).toHaveLength(MAX_LISTED_TEXT);
+    expect(name).toBe(`${"🙂".repeat(MAX_LISTED_TEXT - 1)}…`);
   });
 
   it("reads one note through its URI", async () => {

@@ -8,7 +8,7 @@ import {
   type SecurityOptions,
   type StreamingOptions,
 } from "./server.js";
-import { InMemoryTaskStore, type TaskStore } from "./task-store.js";
+import { InMemoryTaskStore, TERMINAL_STATES, type TaskStore } from "./task-store.js";
 import { buildAgentCard } from "./agent-card.js";
 import {
   ExecutorAbortedError,
@@ -1216,6 +1216,74 @@ describe("tasks evicted while in flight", () => {
     expect(last).toHaveProperty("status.state", "failed");
     // And no artifact was announced for an answer nothing recorded.
     expect(results(events).some((e) => e.kind === "artifact-update")).toBe(false);
+  });
+
+  /**
+   * A store that takes `working` and then refuses every terminal write: the
+   * shape of a write failure that only bites at the end of the run, and the one
+   * where reporting the failure is itself impossible.
+   */
+  function storeThatCannotFinish(): { tasks: InMemoryTaskStore; created: string[] } {
+    const tasks = new InMemoryTaskStore();
+    const created: string[] = [];
+    const create = tasks.create.bind(tasks);
+    vi.spyOn(tasks, "create").mockImplementation((input) => {
+      const task = create(input);
+      created.push(task.id);
+      return task;
+    });
+    const setStatus = tasks.setStatus.bind(tasks);
+    vi.spyOn(tasks, "setStatus").mockImplementation((id, state, message) => {
+      if (TERMINAL_STATES.has(state)) throw new Error("database is locked");
+      return setStatus(id, state, message);
+    });
+    return { tasks, created };
+  }
+
+  /**
+   * A store that would not write is not a store that dropped the task, and the
+   * detached copy the eviction path answers with must not cover for it. The
+   * task is still there and still `working`: reporting `failed` from a copy
+   * handed the client a terminal answer for a task every later `tasks/get`
+   * contradicts, and nothing was ever going to move it on.
+   */
+  it("reports an internal error rather than a failure the store never recorded", async () => {
+    const { tasks, created } = storeThatCannotFinish();
+    const { app } = makeApp({
+      tasks,
+      run: async () => {
+        throw new Error("upstream failed");
+      },
+    });
+
+    const res = await request(app).post("/").send(sendMessage());
+
+    expect(res.status).toBe(200);
+    expect(res.body.error.code).toBe(-32603);
+    expect(res.body.result).toBeUndefined();
+    expect(tasks.get(created[0]!)?.status.state).toBe("working");
+  });
+
+  /**
+   * The same on the stream, where it cannot travel the same way: the response
+   * is already committed to SSE, so an exception out of the handler reaches
+   * express with the headers long sent and the client is left holding a stream
+   * that never ends. The error envelope goes down the stream instead.
+   */
+  it("ends the stream with an error when the store refused to record the failure", async () => {
+    const { tasks } = storeThatCannotFinish();
+    const url = await listen(
+      makeApp({
+        tasks,
+        run: async () => {
+          throw new Error("upstream failed");
+        },
+      }).app,
+    );
+
+    const events = await collectStream(url, streamMessage());
+
+    expect(events.at(-1)).toHaveProperty("error.code", -32603);
   });
 });
 
