@@ -115,6 +115,50 @@ function contract(open: OpenStore) {
       store.setArtifacts(task.id, [{ artifactId: "art1", parts: [] }]);
       expect(store.get(task.id)?.artifacts).toHaveLength(1);
     });
+
+    it("records an answer as one change", () => {
+      const store = open();
+      const task = store.create({ userMessage: userMessage() });
+      store.setStatus(task.id, "working");
+
+      const done = store.complete(
+        task.id,
+        { messageId: "a1", role: "agent", parts: [{ kind: "text", text: "the answer" }] },
+        [{ artifactId: "art1", parts: [] }],
+      );
+
+      expect(done.status.state).toBe("completed");
+      const stored = store.get(task.id)!;
+      expect(stored.status.state).toBe("completed");
+      expect(stored.history).toHaveLength(2);
+      expect(stored.history[1]?.taskId).toBe(task.id);
+      expect(stored.artifacts).toHaveLength(1);
+    });
+
+    /**
+     * A refused transition writes nothing. Applied first, the answer would sit
+     * in a task that never reached `completed` - and the caller, seeing the
+     * write throw, marks it `failed`: one task carrying both the failure the
+     * client is shown and an answer every later turn of the conversation
+     * replays.
+     */
+    it("leaves nothing behind when the completion is refused", () => {
+      const store = open();
+      const task = store.create({ userMessage: userMessage() });
+      store.setStatus(task.id, "working");
+      store.cancel(task.id);
+
+      expect(() =>
+        store.complete(task.id, { messageId: "a1", role: "agent", parts: [] }, [
+          { artifactId: "art1", parts: [] },
+        ]),
+      ).toThrow(InvalidTaskTransition);
+
+      const stored = store.get(task.id)!;
+      expect(stored.status.state).toBe("canceled");
+      expect(stored.history).toHaveLength(1);
+      expect(stored.artifacts ?? []).toHaveLength(0);
+    });
   });
 
   describe(" retention", () => {

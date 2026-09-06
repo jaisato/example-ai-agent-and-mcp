@@ -170,6 +170,19 @@ export interface TaskStore {
   cancel(id: string, statusMessage?: Message): Task;
   appendMessage(id: string, message: Message): Task;
   setArtifacts(id: string, artifacts: Artifact[]): Task;
+  /**
+   * Records an answer as one change: the agent's message, the artifacts it
+   * produced and the move to `completed`.
+   *
+   * One operation rather than three calls, because a store that can fail
+   * mid-way must not leave the answer half-written. Split, a persistent store
+   * that accepted the history entry and then refused the artifacts left a task
+   * still `working` with the answer already in it - and the caller, seeing the
+   * write fail, marked it `failed`. That task then carried both: the failure
+   * the client is shown, and the answer `buildHistory` replays into every
+   * later turn of the conversation.
+   */
+  complete(id: string, message: Message, artifacts: Artifact[]): Task;
   /** Tasks currently retained. Exposed for tests and metrics. */
   readonly size: number;
   /** Releases whatever the store holds open. A no-op for the in-memory one. */
@@ -319,6 +332,20 @@ export class InMemoryTaskStore implements TaskStore {
     const task = this.expect(id);
     task.artifacts = artifacts;
     return task;
+  }
+
+  complete(id: string, message: Message, artifacts: Artifact[]): Task {
+    const task = this.expect(id);
+    // Before anything is written: a refused transition must not leave the
+    // answer in a task that never reached `completed`.
+    if (!canTransition(task.status.state, "completed")) {
+      throw new InvalidTaskTransition(id, task.status.state, "completed");
+    }
+
+    task.history.push({ ...message, taskId: id, contextId: task.contextId });
+    task.artifacts = artifacts;
+
+    return this.setStatus(id, "completed");
   }
 
   /** Number of tasks currently retained. Exposed for tests and metrics. */

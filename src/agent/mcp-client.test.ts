@@ -387,6 +387,40 @@ describe("McpToolClient", () => {
     expect(second.listTools).toHaveBeenCalledTimes(readsSoFar);
   });
 
+  /**
+   * The page guard bounds the work; caching what it cut short would make that
+   * prefix this connection's tool list for good - the permanence the
+   * pagination fix was about, reached from the other side.
+   */
+  it("does not cache a tool list the page guard cut short", async () => {
+    // Always another page, and always a new cursor, so the guard is what ends
+    // the loop rather than the server.
+    let page = 0;
+    const client = fakeClient({
+      listTools: vi.fn().mockImplementation(() => {
+        page += 1;
+
+        return Promise.resolve({ tools: [{ name: `t${page}` }], nextCursor: `page-${page}` });
+      }),
+    });
+    const { mcp, logger } = makeMcp({ clients: [client] });
+
+    await mcp.start();
+    const first = await mcp.listTools();
+
+    expect(first).toHaveLength(50);
+    expect(client.listTools).toHaveBeenCalledTimes(50);
+    expect(logger.warn).toHaveBeenCalledWith(
+      expect.objectContaining({ pages: 50 }),
+      expect.stringContaining("will not be cached"),
+    );
+
+    // Read again rather than served from a cache, so a server that comes back
+    // under the bound is read whole.
+    await mcp.listTools();
+    expect(client.listTools).toHaveBeenCalledTimes(100);
+  });
+
   it("stops rather than spinning on a server whose cursor never advances", async () => {
     const client = fakeClient({
       listTools: vi.fn().mockResolvedValue({ tools: [{ name: "one" }], nextCursor: "same" }),

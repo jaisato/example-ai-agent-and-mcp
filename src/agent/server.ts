@@ -814,9 +814,11 @@ function completeTask(
   }
 
   try {
-    ctx.tasks.appendMessage(task.id, agentMessage);
-    ctx.tasks.setArtifacts(task.id, [artifact]);
-    return { task: ctx.tasks.setStatus(task.id, "completed"), artifact };
+    // One call, so a store that fails part way does not leave the answer on a
+    // task that never reached `completed`: the catch below then marks it
+    // `failed`, and that task carries both the failure the client is shown and
+    // an answer buildHistory replays into every later turn.
+    return { task: ctx.tasks.complete(task.id, agentMessage, [artifact]), artifact };
   } catch (err) {
     // Retention swept the task while the executor ran. The answer is real and
     // `tasks/get` will not serve it, so hand back a detached copy.

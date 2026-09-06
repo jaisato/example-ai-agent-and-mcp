@@ -229,6 +229,28 @@ export class SqliteTaskStore implements TaskStore {
     return task;
   }
 
+  /**
+   * One row, one UPDATE: the message, the artifacts and the terminal state
+   * reach the file together or not at all. Three writes let a disk that filled
+   * between them leave the answer stored on a task still `working`, which the
+   * caller then marked `failed` - a task carrying both the failure the client
+   * is shown and the answer every later turn of the conversation replays.
+   */
+  complete(id: string, message: Message, artifacts: Artifact[]): Task {
+    const task = this.expect(id);
+    if (!canTransition(task.status.state, "completed")) {
+      throw new InvalidTaskTransition(id, task.status.state, "completed");
+    }
+
+    task.history.push({ ...message, taskId: id, contextId: task.contextId });
+    task.artifacts = artifacts;
+    task.status = { state: "completed", timestamp: nowIso() };
+    this.write(task);
+    this.enforceSizeCap();
+
+    return task;
+  }
+
   get size(): number {
     return this.stmts.count.get()?.n ?? 0;
   }

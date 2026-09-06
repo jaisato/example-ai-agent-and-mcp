@@ -147,12 +147,15 @@ export class McpToolClient implements ToolProvider {
    * could not be called for the life of the connection. The pages are followed
    * to the end, with a bound on how many: a server that keeps handing back a
    * cursor - a bug, or a cursor that does not advance - must not spin here.
+   * A list that bound cut short is not cached, because caching it would make
+   * the prefix this connection's whole tool list for good.
    */
   async listTools(options: McpCallOptions = {}): Promise<McpToolDescriptor[]> {
     if (this.toolsCache) return this.toolsCache;
     const client = this.expectConnected();
     const tools: McpToolDescriptor[] = [];
     let cursor: string | undefined;
+    let complete = false;
 
     for (let page = 0; page < MAX_TOOL_PAGES; page++) {
       const answer = await client.listTools(cursor ? { cursor } : undefined, {
@@ -166,8 +169,25 @@ export class McpToolClient implements ToolProvider {
         });
       }
       const next = answer.nextCursor;
-      if (!next || next === cursor) break;
+      if (!next || next === cursor) {
+        complete = true;
+        break;
+      }
       cursor = next;
+    }
+
+    // A list the page guard cut short is not this server's tool list, and
+    // caching it made that prefix the tool list for the life of the
+    // connection - the same permanence the pagination fix was about, arrived
+    // at from the other side. Returned but not kept, so the next turn asks
+    // again and a server that comes back under the bound is read whole.
+    if (!complete) {
+      this.logger.warn(
+        { pages: MAX_TOOL_PAGES, tools: tools.length },
+        "MCP server has more tool pages than we read; the list is incomplete and will not be cached",
+      );
+
+      return tools;
     }
 
     this.toolsCache = tools;

@@ -1164,7 +1164,9 @@ describe("tasks evicted while in flight", () => {
       created.push(task.id);
       return task;
     });
-    vi.spyOn(tasks, "appendMessage").mockImplementation(() => {
+    // The one write the completion path makes: the message, the artifacts and
+    // the terminal state, together.
+    vi.spyOn(tasks, "complete").mockImplementation(() => {
       throw new Error("database is locked");
     });
     return { tasks, created };
