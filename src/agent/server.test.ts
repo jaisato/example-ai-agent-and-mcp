@@ -1170,16 +1170,39 @@ describe("tasks evicted while in flight", () => {
     return { tasks, created };
   }
 
-  it("does not report an answer the store refused to record", async () => {
+  /**
+   * The answer is not reported, and the task does not stay `working` either.
+   * Left to propagate, the write failure became a -32603 with the run already
+   * finished and nothing left to move the task on: it sat in `working` for as
+   * long as the store kept it, and for ever with A2A_ACTIVE_TASK_GRACE_MS at 0,
+   * since a task in an active state is never swept. The streaming path below
+   * has always ended such a run at `failed`; this one now does too.
+   */
+  it("fails the task when the store refused to record the answer", async () => {
     const { tasks, created } = storeThatCannotWrite();
     const { app } = makeApp({ tasks });
 
     const res = await request(app).post("/").send(sendMessage());
 
     expect(res.status).toBe(200);
-    expect(res.body.result).toBeUndefined();
+    expect(res.body.error).toBeUndefined();
+    expect(res.body.result.status.state).toBe("failed");
+    expect(res.body.result.artifacts ?? []).toHaveLength(0);
+    expect(tasks.get(created[0]!)?.status.state).toBe("failed");
+  });
+
+  /** A store that cannot write at all has nothing left to answer with. */
+  it("still reports an internal error when even the failure cannot be recorded", async () => {
+    const { tasks } = storeThatCannotWrite();
+    vi.spyOn(tasks, "setStatus").mockImplementation(() => {
+      throw new Error("database is locked");
+    });
+    const { app } = makeApp({ tasks });
+
+    const res = await request(app).post("/").send(sendMessage());
+
+    expect(res.status).toBe(200);
     expect(res.body.error.code).toBe(-32603);
-    expect(tasks.get(created[0]!)?.status.state).toBe("working");
   });
 
   it("ends the stream with a failure when the store refused to record the answer", async () => {

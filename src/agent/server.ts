@@ -607,7 +607,16 @@ async function handleMessageSend(params: MessageSendParamsInput, ctx: RpcContext
     ctx.runs.finish(task.id);
   }
 
-  return completeTask(ctx, task, result).task;
+  try {
+    return completeTask(ctx, task, result).task;
+  } catch (err) {
+    // The store would not record the answer. Left to propagate, this became a
+    // -32603 while the run was already gone and the task stayed `working` for
+    // as long as the store kept it - for ever with A2A_ACTIVE_TASK_GRACE_MS at
+    // 0, since a task that never leaves an active state is never swept. The
+    // streaming path already ends such a run at `failed`; so does this one.
+    return failTask(ctx, task, err);
+  }
 }
 
 /**
