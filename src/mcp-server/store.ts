@@ -24,6 +24,14 @@ const KbFileSchema = z.object({ notes: z.array(NoteSchema).default([]) });
 /** Called when an existing knowledge-base file can't be parsed. */
 export type WarnFn = (message: string, err: unknown) => void;
 
+/** No note has that id. Its own type so a tool can answer "not found" precisely. */
+export class NoteNotFound extends Error {
+  constructor(readonly id: string) {
+    super(`no note with id ${id}`);
+    this.name = "NoteNotFound";
+  }
+}
+
 const defaultWarn: WarnFn = (message, err) => {
   // stdout is reserved for the MCP JSON-RPC stream, so diagnostics go to stderr.
   process.stderr.write(`[kb-store] ${message}: ${(err as Error)?.message ?? err}\n`);
@@ -124,6 +132,12 @@ export class KnowledgeBase {
     return [...this.notes];
   }
 
+  /** One note by id, or undefined. A copy: the caller must not edit the store. */
+  get(id: string): Note | undefined {
+    const note = this.notes.find((n) => n.id === id);
+    return note ? { ...note } : undefined;
+  }
+
   /**
    * Ranked full-text search. The query is split into word tokens; a note
    * scores once per distinct term and field it matches (title 3, tags 2,
@@ -150,32 +164,83 @@ export class KnowledgeBase {
    * committed before it.
    */
   add(input: { title: string; body: string; tags?: string[] }): Promise<Note> {
-    const run = this.writeChain.then(async () => {
+    return this.serialize(async () => {
       if (this.notes.length >= this.maxNotes) {
         throw new Error(`knowledge base is full (${this.maxNotes} notes)`);
-      }
-      const tags = input.tags ?? [];
-      const size = input.title.length + input.body.length + tags.join("").length;
-      if (size > this.maxNoteChars) {
-        throw new Error(
-          `note is too large (${size} characters; the limit is ${this.maxNoteChars})`,
-        );
       }
       const note: Note = {
         id: randomUUID(),
         title: input.title,
         body: input.body,
-        tags,
+        tags: input.tags ?? [],
         createdAt: new Date().toISOString(),
       };
+      this.checkSize(note);
       const next = [...this.notes, note];
       await this.writeAtomic(next);
       this.notes = next;
       return note;
     });
-    // Keep the chain alive even if this particular write rejects.
+  }
+
+  /**
+   * Edits a note in place: any of title, body and tags, leaving the rest.
+   * Rejects - with nothing changed on disk or in memory - if the note is gone
+   * or the result would exceed the size cap. `createdAt` and `id` are the
+   * note's identity and never move.
+   */
+  update(id: string, patch: { title?: string; body?: string; tags?: string[] }): Promise<Note> {
+    return this.serialize(async () => {
+      const index = this.notes.findIndex((n) => n.id === id);
+      const current = this.notes[index];
+      if (index === -1 || !current) throw new NoteNotFound(id);
+
+      const next: Note = {
+        ...current,
+        ...(patch.title !== undefined ? { title: patch.title } : {}),
+        ...(patch.body !== undefined ? { body: patch.body } : {}),
+        ...(patch.tags !== undefined ? { tags: patch.tags } : {}),
+      };
+      this.checkSize(next);
+
+      const notes = [...this.notes];
+      notes[index] = next;
+      await this.writeAtomic(notes);
+      this.notes = notes;
+      return next;
+    });
+  }
+
+  /** Removes a note. Rejects if it is not there, so a caller learns of a typo. */
+  remove(id: string): Promise<Note> {
+    return this.serialize(async () => {
+      const note = this.notes.find((n) => n.id === id);
+      if (!note) throw new NoteNotFound(id);
+      const notes = this.notes.filter((n) => n.id !== id);
+      await this.writeAtomic(notes);
+      this.notes = notes;
+      return note;
+    });
+  }
+
+  /**
+   * Runs a write after the ones before it, and keeps the chain alive when one
+   * rejects. Every mutation goes through here so concurrent writers each see,
+   * and persist on top of, what the previous one committed - the list is
+   * rewritten whole on each change, so two interleaved writers would otherwise
+   * lose one of the two edits.
+   */
+  private serialize<T>(work: () => Promise<T>): Promise<T> {
+    const run = this.writeChain.then(work);
     this.writeChain = run.then(noop, noop);
     return run;
+  }
+
+  private checkSize(note: { title: string; body: string; tags: string[] }): void {
+    const size = note.title.length + note.body.length + note.tags.join("").length;
+    if (size > this.maxNoteChars) {
+      throw new Error(`note is too large (${size} characters; the limit is ${this.maxNoteChars})`);
+    }
   }
 
   private flush(): Promise<void> {

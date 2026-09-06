@@ -5,8 +5,9 @@ MCP (Model Context Protocol) standardises how applications expose **context**
 
 In this repo:
 
-- The **server** lives in `src/mcp-server/` and exposes three tools backed by
-  a small JSON knowledge base: `kb_search`, `kb_add`, `kb_list`.
+- The **server** lives in `src/mcp-server/` and exposes six tools and one
+  resource template backed by a small JSON knowledge base: `kb_search`,
+  `kb_add`, `kb_list`, `kb_get`, `kb_update`, `kb_delete`, and `kb://notes/{id}`.
 - The **client** lives in `src/agent/mcp-client.ts`, and `src/agent/mcp-pool.ts`
   runs one per configured server behind a single `ToolProvider` that the
   agent's tool-use loop consumes.
@@ -95,6 +96,48 @@ server.registerTool(
 A tool that throws — a store cap, an unwritable file — comes back to the caller
 as a result with `isError: true`, which the agent hands to the model as a
 `tool_result` error rather than failing the task.
+
+## The knowledge-base surface
+
+| Tool        | Does                           | Annotations                         |
+| ----------- | ------------------------------ | ----------------------------------- |
+| `kb_search` | ranked full-text search        | `readOnlyHint`                      |
+| `kb_list`   | every note                     | `readOnlyHint`                      |
+| `kb_get`    | one note by id                 | `readOnlyHint`                      |
+| `kb_add`    | append a note                  | —                                   |
+| `kb_update` | change title, body and/or tags | `idempotentHint`                    |
+| `kb_delete` | remove a note                  | `idempotentHint`, `destructiveHint` |
+
+All six are registered with `registerTool` and zod schemas, so the SDK
+validates arguments and publishes the JSON schema. `kb_update` leaves out what
+you leave out, keeps `id` and `createdAt`, and re-checks the size cap — a note
+cannot grow past `MCP_KB_MAX_NOTE_CHARS` by being edited into it. Every write
+goes through the same serialised, temp-file-plus-rename path as `kb_add`, so a
+failed update or delete leaves both memory and the file exactly as they were.
+
+A missing id is a tool error naming the id (`No note with id …`), not a crash
+and not a silent no-op. A write that fails for any other reason answers "The
+knowledge base could not be written." — a filesystem error's message carries a
+path, and the model does not need it.
+
+## Resources: `kb://notes/{id}`
+
+Notes are also exposed as MCP **resources**, listable and readable:
+
+```jsonc
+// resources/list
+{ "uri": "kb://notes/9c8f…", "name": "A2A protocol", "description": "Tags: a2a, protocol", "mimeType": "text/plain" }
+
+// resources/read { "uri": "kb://notes/9c8f…" }
+{ "contents": [{ "uri": "kb://notes/9c8f…", "mimeType": "text/plain", "text": "A2A protocol  [a2a, …]\nkb://notes/9c8f…\ncreated …\n\nAgent-to-Agent…" }] }
+```
+
+The URI is included in what `kb_search`, `kb_list` and `kb_get` return, so an
+answer can **cite** the note it used and the reader can fetch that exact text
+rather than trusting a paraphrase. A host that supports resources can also
+offer the notes for selection without the model spending a tool call to list
+them — which is the difference between a resource and a tool: a resource is
+application-driven context, a tool is a model-driven action.
 
 ## Tool errors, as the model sees them
 

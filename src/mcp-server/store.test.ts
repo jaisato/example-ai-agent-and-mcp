@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { mkdtemp, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { KnowledgeBase } from "./store.js";
+import { KnowledgeBase, NoteNotFound } from "./store.js";
 
 // `rename` is the commit point of an atomic write; making it fail on demand is
 // how the tests below simulate a crash between "bytes written" and "file
@@ -285,5 +285,93 @@ describe("KnowledgeBase.add", () => {
     expect(kb.list().map((n) => n.title)).not.toContain("slow");
     await pending;
     expect(kb.list().map((n) => n.title)).toContain("slow");
+  });
+});
+
+describe("KnowledgeBase.get, update and remove", () => {
+  async function seeded(path?: string) {
+    const kb = await KnowledgeBase.open(path, { maxNotes: 100 });
+    const note = await kb.add({ title: "Runbook", body: "Restart pod-foo", tags: ["ops"] });
+    return { kb, note };
+  }
+
+  it("hands back a copy, so the caller cannot edit the store behind its back", async () => {
+    const { kb, note } = await seeded();
+    const read = kb.get(note.id);
+    expect(read).toEqual(note);
+    read!.title = "tampered";
+    expect(kb.get(note.id)?.title).toBe("Runbook");
+    expect(kb.get("nope")).toBeUndefined();
+  });
+
+  it("updates only the fields given and keeps the note's identity", async () => {
+    const { kb, note } = await seeded();
+    const updated = await kb.update(note.id, { tags: ["ops", "urgent"] });
+    expect(updated).toEqual({ ...note, tags: ["ops", "urgent"] });
+  });
+
+  it("persists an update and a deletion atomically", async () => {
+    const path = join(dir, "kb.json");
+    const { kb, note } = await seeded(path);
+
+    await kb.update(note.id, { body: "Restart pod-bar" });
+    let onDisk = JSON.parse(await readFile(path, "utf8")) as { notes: { body: string }[] };
+    expect(onDisk.notes.map((n) => n.body)).toContain("Restart pod-bar");
+    // No temp file left behind by either write.
+    expect((await readdir(dir)).filter((f) => f.endsWith(".tmp"))).toEqual([]);
+
+    await kb.remove(note.id);
+    onDisk = JSON.parse(await readFile(path, "utf8")) as { notes: { body: string }[] };
+    expect(onDisk.notes.map((n) => n.body)).not.toContain("Restart pod-bar");
+    expect((await readdir(dir)).filter((f) => f.endsWith(".tmp"))).toEqual([]);
+  });
+
+  it("names a missing note rather than failing silently", async () => {
+    const { kb } = await seeded();
+    await expect(kb.update("nope", { title: "x" })).rejects.toBeInstanceOf(NoteNotFound);
+    await expect(kb.remove("nope")).rejects.toBeInstanceOf(NoteNotFound);
+    await expect(kb.remove("nope")).rejects.toThrow(/no note with id nope/);
+  });
+
+  it("leaves memory and disk untouched when a write fails", async () => {
+    const path = join(dir, "kb.json");
+    const { kb, note } = await seeded(path);
+    const before = await readFile(path, "utf8");
+
+    vi.spyOn(
+      kb as unknown as { writeAtomic: () => Promise<void> },
+      "writeAtomic",
+    ).mockRejectedValue(new Error("disk full"));
+
+    await expect(kb.update(note.id, { body: "new" })).rejects.toThrow("disk full");
+    await expect(kb.remove(note.id)).rejects.toThrow("disk full");
+    expect(kb.get(note.id)?.body).toBe("Restart pod-foo");
+    expect(await readFile(path, "utf8")).toBe(before);
+  });
+
+  it("keeps the size cap on an update", async () => {
+    const kb = await KnowledgeBase.open(undefined, { maxNoteChars: 40 });
+    const note = await kb.add({ title: "small", body: "body" });
+    await expect(kb.update(note.id, { body: "x".repeat(100) })).rejects.toThrow(/too large/);
+    expect(kb.get(note.id)?.body).toBe("body");
+  });
+
+  it("serializes concurrent edits so none is lost", async () => {
+    // Every write rewrites the whole list, so two interleaved writers would
+    // otherwise drop one of the two edits.
+    const kb = await KnowledgeBase.open(join(dir, "kb.json"), { maxNotes: 100 });
+    const [a, b] = await Promise.all([
+      kb.add({ title: "a", body: "a" }),
+      kb.add({ title: "b", body: "b" }),
+    ]);
+    await Promise.all([kb.update(a.id, { body: "a2" }), kb.update(b.id, { body: "b2" })]);
+
+    expect(kb.get(a.id)?.body).toBe("a2");
+    expect(kb.get(b.id)?.body).toBe("b2");
+
+    await Promise.all([kb.remove(a.id), kb.update(b.id, { body: "b3" })]);
+    // The seed notes are still there; only `a` went, and `b`'s edit survived.
+    expect(kb.get(a.id)).toBeUndefined();
+    expect(kb.get(b.id)?.body).toBe("b3");
   });
 });

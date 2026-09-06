@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { createKbServer, main } from "./index.js";
+import { createKbServer, main, noteUri } from "./index.js";
 import { KnowledgeBase } from "./store.js";
 import { collectText } from "../agent/mcp-client.js";
 
@@ -32,15 +32,28 @@ async function callText(client: Client, name: string, args: Record<string, unkno
 }
 
 describe("createKbServer", () => {
-  it("advertises the three knowledge-base tools with their schemas", async () => {
+  it("advertises the knowledge-base tools with their schemas and annotations", async () => {
     const client = await connect(createKbServer(await KnowledgeBase.open()));
     const { tools } = await client.listTools();
 
-    expect(tools.map((t) => t.name).sort()).toEqual(["kb_add", "kb_list", "kb_search"]);
+    expect(tools.map((t) => t.name).sort()).toEqual([
+      "kb_add",
+      "kb_delete",
+      "kb_get",
+      "kb_list",
+      "kb_search",
+      "kb_update",
+    ]);
     const search = tools.find((t) => t.name === "kb_search");
     expect(search?.inputSchema).toMatchObject({ type: "object", required: ["query"] });
     expect(search?.annotations?.readOnlyHint).toBe(true);
     expect(tools.find((t) => t.name === "kb_add")?.annotations?.readOnlyHint).toBe(false);
+    // A client can tell a read from an edit from a deletion before calling.
+    expect(tools.find((t) => t.name === "kb_get")?.annotations?.readOnlyHint).toBe(true);
+    expect(tools.find((t) => t.name === "kb_delete")?.annotations?.destructiveHint).toBe(true);
+    expect(tools.find((t) => t.name === "kb_update")?.inputSchema).toMatchObject({
+      required: ["id"],
+    });
   });
 
   it("searches, numbering and tagging the hits", async () => {
@@ -48,7 +61,10 @@ describe("createKbServer", () => {
 
     const hit = await callText(client, "kb_search", { query: "A2A protocol", limit: 1 });
     expect(hit.isError).toBe(false);
-    expect(hit.text).toMatch(/^1\. A2A protocol {2}\[a2a, protocol, agents\]\n {3}Agent-to-Agent/);
+    // The URI comes with the hit, so an answer can cite the note it used.
+    expect(hit.text).toMatch(
+      /^1\. A2A protocol {2}\[a2a, protocol, agents\]\n {3}kb:\/\/notes\/[0-9a-f-]{36}\n {3}Agent-to-Agent/,
+    );
 
     const miss = await callText(client, "kb_search", { query: "xylophone" });
     expect(miss.text).toBe("No matching notes.");
@@ -68,7 +84,9 @@ describe("createKbServer", () => {
     expect(added.text).toMatch(/^Stored note [0-9a-f-]{36} \("Runbook"\)\.$/);
 
     const listed = await callText(client, "kb_list", {});
-    expect(listed.text).toContain("4. Runbook  [ops]\n   Restart pod-foo");
+    expect(listed.text).toMatch(
+      /4\. Runbook {2}\[ops\]\n {3}kb:\/\/notes\/[0-9a-f-]{36}\n {3}Restart pod-foo/,
+    );
     const onDisk = JSON.parse(await readFile(path, "utf8")) as { notes: { title: string }[] };
     expect(onDisk.notes.map((n) => n.title)).toContain("Runbook");
   });
@@ -101,6 +119,145 @@ describe("createKbServer", () => {
   });
 });
 
+describe("kb_get, kb_update and kb_delete", () => {
+  /** A store with one known note, and a client on top of it. */
+  async function withNote(path?: string) {
+    const kb = await KnowledgeBase.open(path, { maxNotes: 100 });
+    const note = await kb.add({ title: "Runbook", body: "Restart pod-foo", tags: ["ops"] });
+    return { kb, note, client: await connect(createKbServer(kb)) };
+  }
+
+  it("reads one note by id, URI included", async () => {
+    const { note, client } = await withNote();
+    const read = await callText(client, "kb_get", { id: note.id });
+
+    expect(read.isError).toBe(false);
+    expect(read.text).toContain("Runbook  [ops]");
+    expect(read.text).toContain(noteUri(note.id));
+    expect(read.text).toContain("Restart pod-foo");
+  });
+
+  it("answers a missing id as a tool error, not a crash", async () => {
+    const { client } = await withNote();
+    for (const [tool, args] of [
+      ["kb_get", { id: "nope" }],
+      ["kb_update", { id: "nope", title: "x" }],
+      ["kb_delete", { id: "nope" }],
+    ] as const) {
+      const res = await callText(client, tool, args);
+      expect(res.isError).toBe(true);
+      expect(res.text).toBe("No note with id nope.");
+    }
+  });
+
+  it("edits only the fields given, and persists the result", async () => {
+    const path = join(dir, "kb.json");
+    const { kb, note, client } = await withNote(path);
+
+    const updated = await callText(client, "kb_update", { id: note.id, body: "Restart pod-bar" });
+    expect(updated.isError).toBe(false);
+    expect(updated.text).toMatch(/^Updated note [0-9a-f-]{36} \("Runbook"\)\.$/);
+
+    const after = kb.get(note.id);
+    expect(after).toMatchObject({ title: "Runbook", body: "Restart pod-bar", tags: ["ops"] });
+    // Identity does not move when the content does.
+    expect(after?.id).toBe(note.id);
+    expect(after?.createdAt).toBe(note.createdAt);
+
+    const onDisk = JSON.parse(await readFile(path, "utf8")) as { notes: { body: string }[] };
+    expect(onDisk.notes.map((n) => n.body)).toContain("Restart pod-bar");
+  });
+
+  it("refuses an update that changes nothing", async () => {
+    const { note, client } = await withNote();
+    const res = await callText(client, "kb_update", { id: note.id });
+    expect(res.isError).toBe(true);
+    expect(res.text).toMatch(/Nothing to update/);
+  });
+
+  it("keeps the size cap on an update, leaving the note as it was", async () => {
+    const kb = await KnowledgeBase.open(undefined, { maxNoteChars: 50 });
+    const note = await kb.add({ title: "small", body: "body" });
+    const client = await connect(createKbServer(kb));
+
+    const res = await callText(client, "kb_update", { id: note.id, body: "x".repeat(100) });
+
+    expect(res.isError).toBe(true);
+    expect(res.text).toMatch(/too large/);
+    expect(kb.get(note.id)?.body).toBe("body");
+  });
+
+  it("deletes a note and stops listing it", async () => {
+    const path = join(dir, "kb.json");
+    const { kb, note, client } = await withNote(path);
+
+    const res = await callText(client, "kb_delete", { id: note.id });
+    expect(res.isError).toBe(false);
+    expect(res.text).toMatch(/^Deleted note [0-9a-f-]{36} \("Runbook"\)\.$/);
+
+    expect(kb.get(note.id)).toBeUndefined();
+    const onDisk = JSON.parse(await readFile(path, "utf8")) as { notes: { title: string }[] };
+    expect(onDisk.notes.map((n) => n.title)).not.toContain("Runbook");
+  });
+
+  it("reports a write failure without naming the file", async () => {
+    // A filesystem error's message carries a path; the model gets the fact,
+    // not the path.
+    const kb = await KnowledgeBase.open();
+    const note = await kb.add({ title: "x", body: "y" });
+    vi.spyOn(kb, "remove").mockRejectedValue(new Error("EACCES: /srv/secret/kb.json"));
+    const client = await connect(createKbServer(kb));
+
+    const res = await callText(client, "kb_delete", { id: note.id });
+
+    expect(res.isError).toBe(true);
+    expect(res.text).toBe("The knowledge base could not be written.");
+    expect(res.text).not.toContain("/srv");
+  });
+});
+
+describe("kb://notes resources", () => {
+  it("lists every note as a resource with its title and tags", async () => {
+    const kb = await KnowledgeBase.open();
+    const client = await connect(createKbServer(kb));
+
+    const { resources } = await client.listResources();
+
+    expect(resources).toHaveLength(kb.list().length);
+    const first = kb.list()[0];
+    expect(resources[0]).toMatchObject({
+      uri: noteUri(first?.id ?? ""),
+      name: first?.title,
+      mimeType: "text/plain",
+      description: `Tags: ${first?.tags.join(", ")}`,
+    });
+  });
+
+  it("reads one note through its URI", async () => {
+    const kb = await KnowledgeBase.open();
+    const note = await kb.add({ title: "Runbook", body: "Restart pod-foo", tags: ["ops"] });
+    const client = await connect(createKbServer(kb));
+
+    const { contents } = await client.readResource({ uri: noteUri(note.id) });
+
+    expect(contents).toHaveLength(1);
+    expect(contents[0]).toMatchObject({ uri: noteUri(note.id), mimeType: "text/plain" });
+    const content = contents[0];
+    expect(content && "text" in content ? content.text : "").toContain("Restart pod-foo");
+  });
+
+  it("fails a URI that names no note", async () => {
+    const client = await connect(createKbServer(await KnowledgeBase.open()));
+    await expect(client.readResource({ uri: noteUri("nope") })).rejects.toThrow(/nope/);
+  });
+
+  it("advertises the template so a client can discover the shape", async () => {
+    const client = await connect(createKbServer(await KnowledgeBase.open()));
+    const { resourceTemplates } = await client.listResourceTemplates();
+    expect(resourceTemplates.map((t) => t.uriTemplate)).toContain("kb://notes/{id}");
+  });
+});
+
 describe("main", () => {
   it("opens the store named by the environment and serves it over the given transport", async () => {
     const path = join(dir, "kb.json");
@@ -116,7 +273,7 @@ describe("main", () => {
     expect(diagnostics).toEqual(["[kb-mcp-server] ready on stdio"]);
     const client = new Client({ name: "t", version: "0" }, { capabilities: {} });
     await client.connect(clientTransport);
-    expect((await client.listTools()).tools).toHaveLength(3);
+    expect((await client.listTools()).tools).toHaveLength(6);
     // The file was created with the seed data on first boot.
     const onDisk = JSON.parse(await readFile(path, "utf8")) as { notes: unknown[] };
     expect(onDisk.notes).toHaveLength(3);

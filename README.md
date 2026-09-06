@@ -109,7 +109,7 @@ src/
 │   ├── main.ts         # isDirectRun: run a bootstrap only when executed directly
 │   └── types.ts        # A2A: Message, Task, AgentCard, JSON-RPC envelopes
 ├── mcp-server/         # MCP server (stdio transport, knowledge-base tools)
-│   ├── index.ts        # createKbServer (registerTool x3) + main (transport)
+│   ├── index.ts        # createKbServer: 6 tools + kb://notes/{id} resources
 │   └── store.ts        # KnowledgeBase: tiny JSON-on-disk store, atomic writes
 ├── agent/              # the A2A agent itself
 │   ├── index.ts        # startAgent: env, MCP child process, HTTP server, signals
@@ -288,7 +288,12 @@ validation — and the HTTP status policy are described in
 - **Knowledge base caps.** The MCP server's store refuses to grow past
   `MCP_KB_MAX_NOTES` notes or accept a note over `MCP_KB_MAX_NOTE_CHARS`
   characters, so a model that keeps calling `kb_add` cannot grow the process
-  without bound.
+  without bound. `kb_update` re-checks the cap, so a note cannot be edited past
+  it either, and every write is serialised and atomic (temp file + rename).
+- **Notes are also resources.** `kb://notes/{id}` is listable and readable over
+  MCP, and the URI comes back with every search hit, so an answer can cite the
+  note it used instead of paraphrasing it. See
+  [`docs/mcp-protocol.md`](docs/mcp-protocol.md).
 - **Multi-agent.** Because the agent itself speaks A2A, a _second_ agent can
   consume it just like the CLI client does — that's the composability story.
 
