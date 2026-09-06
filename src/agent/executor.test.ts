@@ -25,7 +25,16 @@ type MockLogger = Logger & {
 };
 
 function makeLogger(): MockLogger {
-  return { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() } as unknown as MockLogger;
+  // `child()` returns the same double, so a request-scoped child logger's
+  // lines land on these spies too.
+  const logger = {
+    debug: vi.fn(),
+    info: vi.fn(),
+    warn: vi.fn(),
+    error: vi.fn(),
+    child: () => logger,
+  };
+  return logger as unknown as MockLogger;
 }
 
 const noopLogger = makeLogger();

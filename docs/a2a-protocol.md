@@ -60,6 +60,21 @@ it is known, `null` otherwise) so no client ever has to parse HTML:
 Authentication and rate limiting run before the body is parsed, so a rejected
 caller never gets this process to spend time on its JSON.
 
+### Request tracing (`x-request-id`)
+
+Every response carries an `x-request-id`, health checks and 401s included. It
+is the caller's own header when that is a safe token - letters, digits and
+`_ . : -`, up to 128 characters, which covers a UUID, a ULID or a W3C trace id
+
+- and a generated UUID otherwise. Anything else is refused rather than
+  sanitised: the value goes into log lines, into a response header and into task
+  metadata that `tasks/get` hands back, and none of those want a newline.
+
+The id is bound to the logger for the whole request - the JSON-RPC handler, the
+executor loop, and every MCP call it makes - so one grep reconstructs a call.
+It is also stored on the task as `metadata.requestId`, which is what lets a
+caller quoting an id be matched to a task long after the log has rolled.
+
 ## Agent Card
 
 Returned at `/.well-known/agent.json`:

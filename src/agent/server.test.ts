@@ -20,12 +20,18 @@ import type { Logger } from "../shared/logger.js";
 import { parseSseEvents } from "../shared/sse.js";
 import type { Artifact, JsonRpcResponse, Message, StreamResult, Task } from "../shared/types.js";
 
-const noopLogger = {
-  debug: vi.fn(),
-  info: vi.fn(),
-  warn: vi.fn(),
-  error: vi.fn(),
-} as unknown as Logger;
+// `child()` returns the same double, so assertions on these spies also see the
+// lines a request-scoped child logger wrote.
+const noopLogger: Logger = (() => {
+  const logger = {
+    debug: vi.fn(),
+    info: vi.fn(),
+    warn: vi.fn(),
+    error: vi.fn(),
+    child: () => logger,
+  };
+  return logger as unknown as Logger;
+})();
 
 type RunFn = (text: string, opts: ExecutorRunOptions) => Promise<ExecutorResult>;
 
@@ -724,6 +730,89 @@ describe("tasks/cancel", () => {
 
     const res = await request(app).post("/").send(cancelCall(task.id));
     expect(res.body.result.status.state).toBe("canceled");
+  });
+});
+
+describe("request tracing", () => {
+  const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+  it("generates an id and echoes it on every response", async () => {
+    const { app } = makeApp();
+    for (const res of [
+      await request(app).get("/healthz"),
+      await request(app).get("/.well-known/agent.json"),
+      await request(app).post("/").send(sendMessage()),
+    ]) {
+      expect(res.headers["x-request-id"]).toMatch(UUID);
+    }
+  });
+
+  it("keeps the caller's id when it is a safe token", async () => {
+    const { app } = makeApp();
+    const res = await request(app)
+      .post("/")
+      .set("x-request-id", "trace-abc.123")
+      .send(sendMessage());
+    expect(res.headers["x-request-id"]).toBe("trace-abc.123");
+  });
+
+  it("replaces an id that could poison a log line or a header", async () => {
+    const { app } = makeApp();
+    const res = await request(app)
+      .post("/")
+      .set("x-request-id", "not a safe id")
+      .send(sendMessage());
+    expect(res.headers["x-request-id"]).toMatch(UUID);
+  });
+
+  it("stores the id on the task, so tasks/get produces it later", async () => {
+    const { app } = makeApp();
+    const sent = await request(app).post("/").set("x-request-id", "trace-1").send(sendMessage());
+    expect(sent.body.result.metadata).toEqual({ requestId: "trace-1" });
+
+    const fetched = await request(app)
+      .post("/")
+      .set("x-request-id", "trace-2")
+      .send({
+        jsonrpc: "2.0",
+        id: "g",
+        method: "tasks/get",
+        params: { id: sent.body.result.id },
+      });
+    // The task keeps the id of the request that created it, not of the one
+    // asking about it - that is the whole point of storing it.
+    expect(fetched.body.result.metadata).toEqual({ requestId: "trace-1" });
+  });
+
+  it("binds the id to the logger the executor is given", async () => {
+    let bound: Logger | undefined;
+    const { app } = makeApp({
+      run: async (_text, opts) => {
+        bound = opts.logger;
+        opts.logger?.info({ tool: "kb_search" }, "calling MCP tool");
+        return answer("ok");
+      },
+    });
+    await request(app).post("/").set("x-request-id", "trace-9").send(sendMessage());
+
+    expect(bound).toBeDefined();
+    // The double's child() returns itself, so the call lands on the base spy.
+    expect(noopLogger.info).toHaveBeenCalledWith({ tool: "kb_search" }, "calling MCP tool");
+  });
+
+  it("traces a stream and a rejected request too", async () => {
+    const { app } = makeApp({ security: { authToken: "s3cret" } });
+    const unauthorized = await request(app).post("/").send(sendMessage());
+    expect(unauthorized.status).toBe(401);
+    expect(unauthorized.headers["x-request-id"]).toMatch(UUID);
+
+    const streamed = await fetch(await listen(makeApp().app), {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-request-id": "stream-1" },
+      body: JSON.stringify(streamMessage()),
+    });
+    expect(streamed.headers.get("x-request-id")).toBe("stream-1");
+    await streamed.text();
   });
 });
 

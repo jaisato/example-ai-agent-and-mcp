@@ -34,6 +34,7 @@ import {
   tasksCancelParamsSchema,
   tasksGetParamsSchema,
 } from "./rpc-schemas.js";
+import { requestIdMiddleware, scopeOf, type RequestScope } from "./request-id.js";
 import { RunRegistry } from "./runs.js";
 import {
   artifactChunk,
@@ -129,7 +130,10 @@ type RpcId = JsonRpcRequest["id"];
 interface RpcContext {
   executor: AgentExecutor;
   tasks: TaskStore;
+  /** Bound to this request's id, so every line of its work is correlatable. */
   logger: Logger;
+  /** Recorded on the task, so `tasks/get` can produce it after the log rolls. */
+  requestId: string;
   /** The executor runs in flight, so a task can be stopped by id. */
   runs: RunRegistry;
   maxInputChars: number;
@@ -170,22 +174,28 @@ export function buildServer({
   const sec = security ?? {};
   const isReady: ReadinessProbe = readiness ?? (() => ({ ready: true }));
   const maxBatch = sec.maxBatch ?? DEFAULT_MAX_BATCH;
-  const ctx: RpcContext = {
+  const runs = new RunRegistry();
+  /** Everything a request handler needs that is the same for every request. */
+  const shared = {
     executor,
     tasks,
-    logger,
-    runs: new RunRegistry(),
+    runs,
     maxInputChars: sec.maxInputChars ?? DEFAULT_MAX_INPUT_CHARS,
     maxParts: sec.maxParts ?? DEFAULT_MAX_PARTS,
     keepAliveMs: streaming?.keepAliveMs ?? DEFAULT_KEEP_ALIVE_MS,
     context: context ?? {},
   };
+  /** ...and the two things that are not: this request's id and its logger. */
+  const contextFor = (scope: RequestScope): RpcContext => ({ ...shared, ...scope });
 
   const app = express();
   if (sec.trustProxy !== undefined) app.set("trust proxy", sec.trustProxy);
   if (sec.allowedOrigins && sec.allowedOrigins.length > 0) {
     app.use(cors({ origin: sec.allowedOrigins }));
   }
+  // First, so that every response - a 401, a 429, a health check - carries the
+  // header and every log line of the request carries the id.
+  app.use(requestIdMiddleware(logger));
 
   // Discovery + health stay public so other agents can find this one.
   app.get("/.well-known/agent.json", (_req, res) => {
@@ -240,6 +250,7 @@ export function buildServer({
     jsonBody,
     asyncHandler(async (req, res) => {
       const body: unknown = req.body;
+      const ctx = contextFor(scopeOf(req, logger));
 
       if (Array.isArray(body)) {
         const calls = body as unknown[];
@@ -571,6 +582,7 @@ async function handleMessageSend(params: MessageSendParamsInput, ctx: RpcContext
   const task = ctx.tasks.create({
     contextId: prepared.contextId,
     userMessage: prepared.userMessage,
+    metadata: { requestId: ctx.requestId },
   });
   ctx.tasks.setStatus(task.id, "working");
 
@@ -580,6 +592,7 @@ async function handleMessageSend(params: MessageSendParamsInput, ctx: RpcContext
     result = await ctx.executor.run(prepared.userText, {
       signal: run.signal,
       history: prepared.history,
+      logger: ctx.logger,
     });
   } catch (err) {
     return failTask(ctx, task, err);
@@ -626,6 +639,7 @@ async function handleMessageStream(
     task = ctx.tasks.create({
       contextId: prepared.contextId,
       userMessage: prepared.userMessage,
+      metadata: { requestId: ctx.requestId },
     });
   } catch (err) {
     // Nothing has been streamed yet, so the error travels as a plain envelope.
@@ -684,6 +698,7 @@ async function handleMessageStream(
         signal: run.signal,
         onEvent,
         history: prepared.history,
+        logger: ctx.logger,
       });
     } catch (err) {
       emit(statusUpdate(failTask(ctx, task, err), true));

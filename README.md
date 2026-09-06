@@ -122,6 +122,7 @@ src/
 │   ├── stream.ts       # SSE writer + A2A status/artifact event builders
 │   ├── history.ts      # prior turns of a contextId, bounded, for the model
 │   ├── tool-error.ts   # classifies a failed tool call for the model
+│   ├── request-id.ts   # x-request-id: accept, echo, bind to the logger
 │   ├── runs.ts         # in-flight runs, one AbortController per task
 │   └── shutdown.ts     # idempotent, bounded graceful shutdown
 ├── client/             # CLI A2A client (Agent Card, send, --stream, --cancel)
@@ -223,6 +224,12 @@ validation — and the HTTP status policy are described in
 
   Auth and rate limiting run before the body is parsed. Error responses to
   clients are generic; full details are logged server-side.
+
+- **Tracing.** Every response carries `x-request-id` - the caller's when it is
+  a safe token, generated otherwise. It is bound to the logger for the whole
+  request (executor and MCP calls included) and stored on the task as
+  `metadata.requestId`, so a caller quoting an id can be matched to a task
+  after the logs have rolled.
 
 - **Health.** `GET /healthz` is liveness (the process answers). `GET /readyz` is
   readiness: it answers 503 while the MCP child is not connected, so a load

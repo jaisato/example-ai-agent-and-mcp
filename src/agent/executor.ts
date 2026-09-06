@@ -140,6 +140,12 @@ export interface ExecutorRunOptions {
    * Messages API rejects two consecutive turns of the same role.
    */
   history?: HistoryTurn[];
+  /**
+   * Logger for this run, normally the caller's bound to its request id.
+   * Defaults to the executor's own, so a run started outside a request still
+   * logs - just without a correlation id.
+   */
+  logger?: Logger;
 }
 
 export type ExecutorAbortReason = "timeout" | "canceled";
@@ -203,15 +209,21 @@ export class AgentExecutor {
     }
   }
 
+  /** The logger for one run: the caller's, or this executor's own. */
+  private log(opts: ExecutorRunOptions): Logger {
+    return opts.logger ?? this.logger;
+  }
+
   private async loop(
     userText: string,
     signal: AbortSignal,
     opts: ExecutorRunOptions,
   ): Promise<ExecutorResult> {
     const { onEvent } = opts;
+    const log = this.log(opts);
     const tools = await this.buildTools(signal);
     const history = opts.history ?? [];
-    if (history.length > 0) this.logger.debug({ turns: history.length }, "prior turns loaded");
+    if (history.length > 0) log.debug({ turns: history.length }, "prior turns loaded");
     const messages: MessageParam[] = [
       ...history.map((turn): MessageParam => ({ role: turn.role, content: turn.text })),
       { role: "user", content: userText },
@@ -222,29 +234,29 @@ export class AgentExecutor {
       signal.throwIfAborted();
       onEvent?.({ type: "turn_start", turn });
       const response = await this.create({ tools, messages }, signal, onEvent);
-      this.logger.debug({ stop_reason: response.stop_reason, turn }, "Claude response");
+      log.debug({ stop_reason: response.stop_reason, turn }, "Claude response");
       messages.push({ role: "assistant", content: response.content });
 
       if (response.stop_reason === "pause_turn") {
         // The API paused a long-running turn. Re-sending the history as it
         // stands - assistant turn last, no new user message - resumes it.
-        this.logger.debug({ turn }, "turn paused by the API; resuming");
+        log.debug({ turn }, "turn paused by the API; resuming");
         continue;
       }
-      if (response.stop_reason !== "tool_use") return this.finish(response, toolCalls);
+      if (response.stop_reason !== "tool_use") return this.finish(response, toolCalls, log);
 
       const toolUses = response.content.filter((b): b is ToolUseBlock => b.type === "tool_use");
       if (toolUses.length === 0) {
         // Nothing to execute, and a user turn with empty content is rejected by
         // the API, so there is no valid way to continue. Whatever text came
         // with the response is the answer.
-        this.logger.warn({ turn }, "tool_use stop without tool_use blocks; treating as the answer");
-        return this.finish(response, toolCalls);
+        log.warn({ turn }, "tool_use stop without tool_use blocks; treating as the answer");
+        return this.finish(response, toolCalls, log);
       }
 
       const toolResults: ToolResultBlockParam[] = [];
       for (const use of toolUses) {
-        toolResults.push(await this.invoke(use, toolCalls, signal, onEvent));
+        toolResults.push(await this.invoke(use, toolCalls, signal, log, onEvent));
       }
       messages.push({ role: "user", content: toolResults });
     }
@@ -253,17 +265,14 @@ export class AgentExecutor {
     // that keeps the tool definitions (the API requires them whenever the
     // message history contains tool_use/tool_result blocks) but disallows tool
     // use via tool_choice "none", so Claude must produce a final text answer.
-    this.logger.warn(
-      { turns: this.maxToolTurns },
-      "tool-use budget exhausted; forcing a final answer",
-    );
+    log.warn({ turns: this.maxToolTurns }, "tool-use budget exhausted; forcing a final answer");
     onEvent?.({ type: "turn_start", turn: this.maxToolTurns });
     const final = await this.create(
       { tools, messages, tool_choice: { type: "none" } },
       signal,
       onEvent,
     );
-    return this.finish(final, toolCalls);
+    return this.finish(final, toolCalls, log);
   }
 
   /**
@@ -306,13 +315,14 @@ export class AgentExecutor {
     use: ToolUseBlock,
     toolCalls: ToolCallRecord[],
     signal: AbortSignal,
+    log: Logger,
     onEvent?: (event: ExecutorEvent) => void,
   ): Promise<ToolResultBlockParam> {
     const args = asArgs(use.input);
     // Arguments can carry whatever the user typed, so they stay out of the
     // default log level.
-    this.logger.info({ tool: use.name }, "calling MCP tool");
-    this.logger.debug({ tool: use.name, args }, "MCP tool arguments");
+    log.info({ tool: use.name }, "calling MCP tool");
+    log.debug({ tool: use.name, args }, "MCP tool arguments");
     onEvent?.({ type: "tool_call", name: use.name });
 
     let record: ToolCallRecord;
@@ -330,7 +340,7 @@ export class AgentExecutor {
       // internals - would end up in its context and possibly in its answer.
       // The original stays here, in the log.
       const error = toToolError(err);
-      this.logger.warn({ err, tool: use.name, code: error.code }, "MCP tool call failed");
+      log.warn({ err, tool: use.name, code: error.code }, "MCP tool call failed");
       record = { name: use.name, input: args, output: JSON.stringify(error), error };
     }
     toolCalls.push(record);
@@ -342,19 +352,16 @@ export class AgentExecutor {
   }
 
   /** Turns the final model response into the result, handling every stop reason. */
-  private finish(response: ModelMessage, toolCalls: ToolCallRecord[]): ExecutorResult {
+  private finish(response: ModelMessage, toolCalls: ToolCallRecord[], log: Logger): ExecutorResult {
     const text = extractText(response.content);
     const stopReason = response.stop_reason;
     switch (stopReason) {
       case "max_tokens":
       case "model_context_window_exceeded":
-        this.logger.warn(
-          { stop_reason: stopReason, max_tokens: this.maxTokens },
-          "answer truncated",
-        );
+        log.warn({ stop_reason: stopReason, max_tokens: this.maxTokens }, "answer truncated");
         return { text: text || TRUNCATED_FALLBACK, toolCalls, stopReason, truncated: true };
       case "refusal":
-        this.logger.warn(
+        log.warn(
           { category: response.stop_details?.category ?? null },
           "model declined the request",
         );

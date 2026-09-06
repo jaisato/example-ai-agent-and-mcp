@@ -40,6 +40,9 @@ export const TERMINAL_STATES: ReadonlySet<TaskState> = new Set<TaskState>([
   "canceled",
 ]);
 
+/** Free-form annotations stored with a task, e.g. the request that created it. */
+export type TaskMetadata = Record<string, unknown>;
+
 export function canTransition(from: TaskState, to: TaskState): boolean {
   return TRANSITIONS[from].includes(to);
 }
@@ -158,7 +161,7 @@ export interface TaskStoreOptions {
  * relied on the difference would work on one and not the other.
  */
 export interface TaskStore {
-  create(opts: { contextId?: string; userMessage: Message }): Task;
+  create(opts: { contextId?: string; userMessage: Message; metadata?: TaskMetadata }): Task;
   get(id: string): Task | undefined;
   /** Every task of one conversation, oldest first, expired ones dropped. */
   listByContext(contextId: string): Task[];
@@ -208,7 +211,7 @@ export class InMemoryTaskStore implements TaskStore {
     this.clock = opts.clock ?? Date.now;
   }
 
-  create(opts: { contextId?: string; userMessage: Message }): Task {
+  create(opts: { contextId?: string; userMessage: Message; metadata?: TaskMetadata }): Task {
     this.evictExpired();
 
     const id = randomUUID();
@@ -220,6 +223,7 @@ export class InMemoryTaskStore implements TaskStore {
       status: { state: "submitted", timestamp: now() },
       history: [{ ...opts.userMessage, taskId: id, contextId }],
       artifacts: [],
+      ...(opts.metadata ? { metadata: opts.metadata } : {}),
     };
     this.tasks.set(id, task);
     this.createdAt.set(id, this.clock());

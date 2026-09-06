@@ -10,6 +10,7 @@ import {
   isExpiredAt,
   isProtectedAt,
   UnknownTask,
+  type TaskMetadata,
   type TaskStore,
   type TaskStoreOptions,
 } from "./task-store.js";
@@ -108,7 +109,7 @@ export class SqliteTaskStore implements TaskStore {
     };
   }
 
-  create(opts: { contextId?: string; userMessage: Message }): Task {
+  create(opts: { contextId?: string; userMessage: Message; metadata?: TaskMetadata }): Task {
     this.evictExpired();
 
     const id = randomUUID();
@@ -120,6 +121,7 @@ export class SqliteTaskStore implements TaskStore {
       status: { state: "submitted", timestamp: nowIso() },
       history: [{ ...opts.userMessage, taskId: id, contextId }],
       artifacts: [],
+      ...(opts.metadata ? { metadata: opts.metadata } : {}),
     };
     this.stmts.insert.run(id, contextId, task.status.state, this.clock(), JSON.stringify(task));
 

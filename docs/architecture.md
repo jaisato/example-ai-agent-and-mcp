@@ -94,6 +94,18 @@ Keeping them separate means:
   with a vector store (e.g. pgvector, Qdrant) and turn `kb_search` into a
   hybrid retrieval call.
 
+## Observability
+
+`request-id.ts` gives each request an id (the caller's `x-request-id` when it
+is a safe token, a UUID otherwise), echoes it, and puts a `logger.child({
+requestId })` on the request. The JSON-RPC handler passes that logger to
+`executor.run()`, which uses it for the model turns and the MCP calls, so every
+line of one request's work shares a correlation id. The id is stored on the
+task as `metadata.requestId` too - logs roll, tasks persist.
+
+The MCP client's own background lines - a reconnect, the child's stderr - carry
+no request id on purpose: they do not belong to any one request.
+
 ## Transport choices
 
 | Boundary             | Transport implemented                   | Other options                                                        |
