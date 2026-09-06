@@ -6,6 +6,7 @@ import {
   DEFAULT_MAX_TOKENS,
   DEFAULT_REQUEST_TIMEOUT_MS,
   ExecutorAbortedError,
+  withCacheBreakpoint,
   type ExecutorEvent,
   type ExecutorOptions,
 } from "./executor.js";
@@ -521,6 +522,136 @@ describe("AgentExecutor deadlines", () => {
   it("rethrows ordinary upstream failures unchanged", async () => {
     const create = vi.fn().mockRejectedValue(new Error("529 overloaded"));
     await expect(buildExecutor(create).run("q")).rejects.toThrow("529 overloaded");
+  });
+});
+
+describe("AgentExecutor prompt caching and usage", () => {
+  function respond(usage?: Record<string, number | null>) {
+    return vi.fn().mockResolvedValue({
+      stop_reason: "end_turn",
+      content: [{ type: "text", text: "hi" }],
+      ...(usage ? { usage } : {}),
+    });
+  }
+
+  it("marks the system prompt and the last tool as cacheable", async () => {
+    const create = respond();
+    const mcp = fakeMcp({
+      listTools: vi.fn().mockResolvedValue([
+        { name: "a", description: "a", inputSchema: { type: "object", properties: {} } },
+        { name: "b", description: "b", inputSchema: { type: "object", properties: {} } },
+      ]),
+    });
+
+    await buildExecutor(create, mcp).run("q");
+
+    const params = paramsOfCall(create, 0) as {
+      system: { type: string; text: string; cache_control?: unknown }[];
+      tools: { name: string; cache_control?: unknown }[];
+    };
+    // A breakpoint caches everything before it. Order is tools, then system,
+    // then messages - so these two cover the whole static prefix.
+    expect(params.system[0]).toMatchObject({ type: "text", cache_control: { type: "ephemeral" } });
+    expect(params.tools[0]?.cache_control).toBeUndefined();
+    expect(params.tools[1]?.cache_control).toEqual({ type: "ephemeral" });
+    // Two of the four breakpoints the API allows.
+    expect(JSON.stringify(params).match(/ephemeral/g)).toHaveLength(2);
+  });
+
+  it("leaves the request valid when there are no tools to mark", async () => {
+    const create = respond();
+    const mcp = fakeMcp({ listTools: vi.fn().mockResolvedValue([]) });
+    await buildExecutor(create, mcp).run("q");
+    expect((paramsOfCall(create, 0) as { tools: unknown[] }).tools).toEqual([]);
+  });
+
+  it("returns the cache figures, summed over every call of the run", async () => {
+    const create = vi
+      .fn()
+      .mockResolvedValueOnce({
+        stop_reason: "tool_use",
+        content: [{ type: "tool_use", id: "t1", name: "kb_search", input: {} }],
+        usage: {
+          input_tokens: 10,
+          output_tokens: 5,
+          cache_creation_input_tokens: 800,
+          cache_read_input_tokens: 0,
+        },
+      })
+      .mockResolvedValueOnce({
+        stop_reason: "end_turn",
+        content: [{ type: "text", text: "done" }],
+        usage: {
+          input_tokens: 30,
+          output_tokens: 7,
+          cache_creation_input_tokens: 0,
+          cache_read_input_tokens: 800,
+        },
+      });
+
+    const result = await buildExecutor(create).run("q");
+
+    expect(result.usage).toEqual({
+      inputTokens: 40,
+      outputTokens: 12,
+      cacheCreationInputTokens: 800,
+      cacheReadInputTokens: 800,
+      calls: 2,
+    });
+  });
+
+  it("counts a response with no usage, or null cache figures, as zero", async () => {
+    const withNulls = respond({
+      input_tokens: 3,
+      output_tokens: 1,
+      cache_creation_input_tokens: null,
+      cache_read_input_tokens: null,
+    });
+    expect((await buildExecutor(withNulls).run("q")).usage).toEqual({
+      inputTokens: 3,
+      outputTokens: 1,
+      cacheCreationInputTokens: 0,
+      cacheReadInputTokens: 0,
+      calls: 1,
+    });
+
+    expect((await buildExecutor(respond()).run("q")).usage).toMatchObject({
+      inputTokens: 0,
+      calls: 1,
+    });
+  });
+
+  it("logs the totals so a cache that never hits is visible", async () => {
+    const logger = makeLogger();
+    const create = respond({
+      input_tokens: 10,
+      output_tokens: 2,
+      cache_creation_input_tokens: 0,
+      cache_read_input_tokens: 700,
+    });
+
+    await buildExecutor(create, fakeMcp(), {}, logger).run("q");
+
+    expect(logger.info).toHaveBeenCalledWith(
+      { usage: expect.objectContaining({ cacheReadInputTokens: 700 }) },
+      "model usage",
+    );
+  });
+});
+
+describe("withCacheBreakpoint", () => {
+  it("marks only the last tool, and copes with none", () => {
+    const tool = (name: string) => ({
+      name,
+      description: name,
+      input_schema: { type: "object" as const, properties: {} },
+    });
+    expect(withCacheBreakpoint([])).toEqual([]);
+    const marked = withCacheBreakpoint([tool("a"), tool("b")]);
+    expect(marked[0]).not.toHaveProperty("cache_control");
+    expect(marked[1]).toHaveProperty("cache_control", { type: "ephemeral" });
+    // The originals are untouched.
+    expect(marked[1]).not.toBe(tool("b"));
   });
 });
 

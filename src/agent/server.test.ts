@@ -63,7 +63,24 @@ function makeApp(
 }
 
 function answer(text: string, extra: Partial<ExecutorResult> = {}): ExecutorResult {
-  return { text, toolCalls: [], stopReason: "end_turn", truncated: false, ...extra };
+  return {
+    text,
+    toolCalls: [],
+    usage: noUsage(),
+    stopReason: "end_turn",
+    truncated: false,
+    ...extra,
+  };
+}
+
+function noUsage(): ExecutorResult["usage"] {
+  return {
+    inputTokens: 0,
+    outputTokens: 0,
+    cacheReadInputTokens: 0,
+    cacheCreationInputTokens: 0,
+    calls: 0,
+  };
 }
 
 function sendMessage(text = "hello", role = "user") {
@@ -249,6 +266,19 @@ describe("JSON-RPC dispatch", () => {
       (p: { kind: string }) => p.kind === "data",
     );
     expect(data.data).toEqual({ toolCalls: [], stopReason: "max_tokens", truncated: true });
+  });
+
+  it("puts the run's token usage on the answer artifact", async () => {
+    const usage = {
+      inputTokens: 1200,
+      outputTokens: 80,
+      cacheReadInputTokens: 1000,
+      cacheCreationInputTokens: 0,
+      calls: 2,
+    };
+    const { app } = makeApp({ run: async () => answer("hi", { usage }) });
+    const res = await request(app).post("/").send(sendMessage());
+    expect(res.body.result.artifacts[0].metadata).toEqual({ usage });
   });
 
   it("keeps the structured tool error in the answer artifact", async () => {

@@ -27,7 +27,19 @@ function makeLogger(): MockLogger {
 }
 
 function answer(text: string): ExecutorResult {
-  return { text, toolCalls: [], stopReason: "end_turn", truncated: false };
+  return {
+    text,
+    toolCalls: [],
+    usage: {
+      inputTokens: 0,
+      outputTokens: 0,
+      cacheReadInputTokens: 0,
+      cacheCreationInputTokens: 0,
+      calls: 0,
+    },
+    stopReason: "end_turn",
+    truncated: false,
+  };
 }
 
 const RPC_BODY = JSON.stringify({

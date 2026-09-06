@@ -94,6 +94,32 @@ Keeping them separate means:
   with a vector store (e.g. pgvector, Qdrant) and turn `kb_search` into a
   hybrid retrieval call.
 
+## Prompt caching
+
+Every model call sends the same two things in front of the conversation: the
+tool definitions and the system prompt. The API renders `tools` -> `system` ->
+`messages`, so `executor.ts` puts a `cache_control: {type: "ephemeral"}`
+breakpoint on the **last tool** and one on the **system prompt** - two of the
+four the API allows - which marks the entire static prefix as cacheable. The
+tool-use loop makes one call per round trip, so the saving is per turn as well
+as per run.
+
+Caching is a prefix match, so a breakpoint only pays off if what precedes it is
+byte-identical every time. It is here: the system prompt is a constant, and the
+tool list comes from the MCP servers in a stable order. What follows the
+breakpoints - the conversation, the replayed history - is exactly the part that
+differs, and stays outside the cached prefix.
+
+Nothing guarantees a hit. The API only caches a prefix once it exceeds a
+model-dependent minimum (roughly 1-4k tokens), which the bundled knowledge
+server's three tools may not reach. That is why the run's usage is logged and
+kept: `cache_read_input_tokens` staying at zero across repeated runs is the
+signal that the prefix is too small, or that something upstream is invalidating
+it. The totals - input, output, cache reads, cache writes and the number of
+calls - are summed over the whole run, logged as `model usage`, and stored on
+the answer artifact's `metadata.usage`, so the cost of an answer is readable
+from the task rather than only from the logs.
+
 ## Observability
 
 `request-id.ts` gives each request an id (the caller's `x-request-id` when it

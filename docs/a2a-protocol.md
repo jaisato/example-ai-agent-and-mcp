@@ -295,8 +295,16 @@ Response (abridged):
       "name": "answer",
       "parts": [
         { "kind": "text", "text": "A2A is..." },
-        { "kind": "data", "data": { "toolCalls": [{ "name": "kb_search", ... }] } }
-      ]
+        { "kind": "data", "data": {
+          "toolCalls": [{ "name": "kb__kb_search", "input": {...}, "output": "..." }],
+          "stopReason": "end_turn",
+          "truncated": false
+        } }
+      ],
+      "metadata": { "usage": {
+        "inputTokens": 1240, "outputTokens": 96,
+        "cacheReadInputTokens": 1100, "cacheCreationInputTokens": 0, "calls": 2
+      } }
     }]
   }
 }

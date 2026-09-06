@@ -96,9 +96,29 @@ export interface ToolCallRecord {
   error?: ToolError;
 }
 
+/**
+ * Tokens the whole run cost, summed over every model call it made.
+ *
+ * Kept because the two cache figures are the only way to tell whether prompt
+ * caching is doing anything: a breakpoint that never gets a hit costs 25% more
+ * on the write and saves nothing, and nothing else in the response says so.
+ */
+export interface UsageTotals {
+  inputTokens: number;
+  outputTokens: number;
+  /** Tokens served from the cache instead of being re-read. */
+  cacheReadInputTokens: number;
+  /** Tokens written into the cache (billed at a premium, once). */
+  cacheCreationInputTokens: number;
+  /** How many model calls the run made. */
+  calls: number;
+}
+
 export interface ExecutorResult {
   text: string;
   toolCalls: ToolCallRecord[];
+  /** What the run cost, cache hits included. */
+  usage: UsageTotals;
   /** Why the model stopped on the call that produced `text`. */
   stopReason: StopReason | null;
   /** True when the model ran out of output tokens (or context), so `text` is partial. */
@@ -231,11 +251,13 @@ export class AgentExecutor {
       { role: "user", content: userText },
     ];
     const toolCalls: ToolCallRecord[] = [];
+    const usage = emptyUsage();
 
     for (let turn = 0; turn < this.maxToolTurns; turn++) {
       signal.throwIfAborted();
       onEvent?.({ type: "turn_start", turn });
       const response = await this.create({ tools, messages }, signal, onEvent);
+      accumulate(usage, response);
       log.debug({ stop_reason: response.stop_reason, turn }, "Claude response");
       messages.push({ role: "assistant", content: response.content });
 
@@ -245,7 +267,7 @@ export class AgentExecutor {
         log.debug({ turn }, "turn paused by the API; resuming");
         continue;
       }
-      if (response.stop_reason !== "tool_use") return this.finish(response, toolCalls, log);
+      if (response.stop_reason !== "tool_use") return this.finish(response, toolCalls, usage, log);
 
       const toolUses = response.content.filter((b): b is ToolUseBlock => b.type === "tool_use");
       if (toolUses.length === 0) {
@@ -253,7 +275,7 @@ export class AgentExecutor {
         // the API, so there is no valid way to continue. Whatever text came
         // with the response is the answer.
         log.warn({ turn }, "tool_use stop without tool_use blocks; treating as the answer");
-        return this.finish(response, toolCalls, log);
+        return this.finish(response, toolCalls, usage, log);
       }
 
       const toolResults: ToolResultBlockParam[] = [];
@@ -274,7 +296,8 @@ export class AgentExecutor {
       signal,
       onEvent,
     );
-    return this.finish(final, toolCalls, log);
+    accumulate(usage, final);
+    return this.finish(final, toolCalls, usage, log);
   }
 
   /**
@@ -294,8 +317,15 @@ export class AgentExecutor {
     const body: MessageCreateParamsNonStreaming = {
       model: this.model,
       max_tokens: this.maxTokens,
-      system: SYSTEM_PROMPT,
+      // A cache breakpoint on the system prompt, and one on the last tool.
+      // The API renders tools, then system, then messages, so those two mark
+      // the end of everything that is identical on every call - within a run
+      // (the loop makes one call per tool round trip) and between runs. What
+      // follows them is the conversation, which is different every time and
+      // must not be inside the cached prefix. See withCacheBreakpoint.
+      system: [{ type: "text", text: SYSTEM_PROMPT, cache_control: { type: "ephemeral" } }],
       ...params,
+      tools: withCacheBreakpoint(params.tools),
     };
     if (!onEvent) return this.anthropic.messages.create(body, { signal });
 
@@ -354,24 +384,33 @@ export class AgentExecutor {
   }
 
   /** Turns the final model response into the result, handling every stop reason. */
-  private finish(response: ModelMessage, toolCalls: ToolCallRecord[], log: Logger): ExecutorResult {
+  private finish(
+    response: ModelMessage,
+    toolCalls: ToolCallRecord[],
+    usage: UsageTotals,
+    log: Logger,
+  ): ExecutorResult {
     const text = extractText(response.content);
     const stopReason = response.stop_reason;
+    // The cache figures are the point of logging usage at all: a hit rate of
+    // zero across repeated runs means a breakpoint is being invalidated by
+    // something upstream of it, and nothing else reports that.
+    log.info({ usage }, "model usage");
     switch (stopReason) {
       case "max_tokens":
       case "model_context_window_exceeded":
         log.warn({ stop_reason: stopReason, max_tokens: this.maxTokens }, "answer truncated");
-        return { text: text || TRUNCATED_FALLBACK, toolCalls, stopReason, truncated: true };
+        return { text: text || TRUNCATED_FALLBACK, toolCalls, usage, stopReason, truncated: true };
       case "refusal":
         log.warn(
           { category: response.stop_details?.category ?? null },
           "model declined the request",
         );
-        return { text: text || REFUSAL_FALLBACK, toolCalls, stopReason, truncated: false };
+        return { text: text || REFUSAL_FALLBACK, toolCalls, usage, stopReason, truncated: false };
       default:
         // end_turn, stop_sequence, a pause_turn that outlived the budget, or
         // a tool_use stop with nothing to execute.
-        return { text: text || NO_ANSWER_FALLBACK, toolCalls, stopReason, truncated: false };
+        return { text: text || NO_ANSWER_FALLBACK, toolCalls, usage, stopReason, truncated: false };
     }
   }
 
@@ -405,6 +444,46 @@ export class AgentExecutor {
         )
       : new ExecutorAbortedError("canceled", "executor run was canceled", { cause });
   }
+}
+
+/**
+ * Marks the end of the tool definitions as cacheable.
+ *
+ * A breakpoint caches everything *before* it, so one on the last tool covers
+ * the whole tool list - and, with the system breakpoint, the entire static
+ * prefix of every call. Two breakpoints of the four the API allows.
+ *
+ * Nothing here guarantees a hit: the API only caches a prefix once it passes a
+ * model-dependent minimum (roughly 1-4k tokens), so a small tool set may never
+ * cache at all. That is not a failure mode to guard against, it is why the
+ * usage figures are logged - `cache_read_input_tokens` staying at zero is the
+ * signal that the prefix is too small or something is invalidating it.
+ */
+export function withCacheBreakpoint(tools: Tool[]): Tool[] {
+  if (tools.length === 0) return tools;
+  return tools.map((tool, index) =>
+    index === tools.length - 1 ? { ...tool, cache_control: { type: "ephemeral" } } : tool,
+  );
+}
+
+function emptyUsage(): UsageTotals {
+  return {
+    inputTokens: 0,
+    outputTokens: 0,
+    cacheReadInputTokens: 0,
+    cacheCreationInputTokens: 0,
+    calls: 0,
+  };
+}
+
+/** Adds one response's usage to the run's totals. Absent figures count as zero. */
+function accumulate(totals: UsageTotals, response: ModelMessage): void {
+  const usage: Partial<ModelMessage["usage"]> = response.usage ?? {};
+  totals.calls += 1;
+  totals.inputTokens += usage.input_tokens ?? 0;
+  totals.outputTokens += usage.output_tokens ?? 0;
+  totals.cacheReadInputTokens += usage.cache_read_input_tokens ?? 0;
+  totals.cacheCreationInputTokens += usage.cache_creation_input_tokens ?? 0;
 }
 
 function extractText(content: ContentBlock[]): string {

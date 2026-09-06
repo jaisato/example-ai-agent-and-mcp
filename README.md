@@ -294,6 +294,12 @@ validation — and the HTTP status policy are described in
   MCP, and the URI comes back with every search hit, so an answer can cite the
   note it used instead of paraphrasing it. See
   [`docs/mcp-protocol.md`](docs/mcp-protocol.md).
+- **Prompt caching.** The system prompt and the tool definitions carry
+  `cache_control: {type: "ephemeral"}` breakpoints, so the static prefix of
+  every model call is cacheable. Whether it actually caches depends on the
+  prefix passing the API's model-dependent minimum, which is why every run logs
+  its token usage - cache reads included - and stores the totals on the answer
+  artifact's `metadata.usage`.
 - **Multi-agent.** Because the agent itself speaks A2A, a _second_ agent can
   consume it just like the CLI client does — that's the composability story.
 

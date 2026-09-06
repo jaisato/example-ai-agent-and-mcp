@@ -759,6 +759,11 @@ function completeTask(
         },
       },
     ],
+    // What the answer cost, cache hits included. On the artifact rather than in
+    // the data part because it is about how the answer was produced, not part
+    // of it - and a caller adding up spend wants one place to read, not a
+    // search through parts.
+    metadata: { usage: result.usage },
   };
 
   const current = ctx.tasks.get(task.id);
