@@ -62,13 +62,26 @@ export interface KnowledgeBaseOptions {
  *   - a note joins the in-memory list only after its write succeeded, so what
  *     `list()` and `search()` return is never more than what disk holds;
  *   - a file that fails validation is moved aside, never overwritten, and the
- *     warning names the backup so its notes can be recovered.
+ *     warning names the backup so its notes can be recovered;
+ *   - a note the caps hold back from this run is still written back out, so a
+ *     setting never deletes what it only meant to hide.
  *
- * Every note lives in memory and is rewritten on each add, so the store is
- * capped in count and note size; a model that keeps calling kb_add cannot grow
- * the process or the file without bound.
+ * Every served note lives in memory and is rewritten on each add, so the store
+ * is capped in count and note size; a model that keeps calling kb_add cannot
+ * grow the process or the file without bound.
  */
 export class KnowledgeBase {
+  /**
+   * Every note the backing file holds, in file order - what a write persists.
+   *
+   * Identical to `notes` unless the file outgrew the caps, in which case it
+   * also carries the notes held back from this run. Keeping only the served
+   * subset here made the caps destructive: the first kb_add/kb_update/kb_delete
+   * rewrote the file from it and the held-back notes were gone for good, so
+   * raising the limit could not bring them back the way the warning promises.
+   */
+  private stored: Note[] = [];
+  /** The subset of `stored` the caps allow this run: what every read serves. */
   private notes: Note[] = [];
   private readonly path?: string;
   private readonly maxNotes: number;
@@ -85,11 +98,13 @@ export class KnowledgeBase {
 
   private constructor(
     path: string | undefined,
-    notes: Note[],
+    stored: Note[],
+    served: Note[],
     caps: { maxNotes: number; maxNoteChars: number },
   ) {
     this.path = path;
-    this.notes = notes;
+    this.stored = stored;
+    this.notes = served;
     this.maxNotes = caps.maxNotes;
     this.maxNoteChars = caps.maxNoteChars;
   }
@@ -100,7 +115,7 @@ export class KnowledgeBase {
       maxNotes: options.maxNotes ?? DEFAULT_MAX_NOTES,
       maxNoteChars: options.maxNoteChars ?? DEFAULT_MAX_NOTE_CHARS,
     };
-    if (!path) return new KnowledgeBase(undefined, seedNotes(), caps);
+    if (!path) return KnowledgeBase.ofSeed(undefined, caps);
 
     let raw: string;
     try {
@@ -108,7 +123,7 @@ export class KnowledgeBase {
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code === "ENOENT") {
         // First boot: create the file with seed data.
-        const kb = new KnowledgeBase(path, seedNotes(), caps);
+        const kb = KnowledgeBase.ofSeed(path, caps);
         await kb.flush();
         return kb;
       }
@@ -118,7 +133,13 @@ export class KnowledgeBase {
     try {
       const parsed = KbFileSchema.parse(JSON.parse(raw));
 
-      return new KnowledgeBase(path, withinCaps(parsed.notes, caps, onWarn, path), caps);
+      // The whole file stays the write set; only the reads are capped.
+      return new KnowledgeBase(
+        path,
+        parsed.notes,
+        withinCaps(parsed.notes, caps, onWarn, path),
+        caps,
+      );
     } catch (err) {
       // Malformed JSON or schema mismatch: don't crash the server, but don't
       // write seed data over whatever the file still holds either. Move it
@@ -130,10 +151,19 @@ export class KnowledgeBase {
         `knowledge base at ${path} is invalid; moved it to ${backup} and starting from seed data`,
         err,
       );
-      const kb = new KnowledgeBase(path, seedNotes(), caps);
+      const kb = KnowledgeBase.ofSeed(path, caps);
       await kb.flush();
       return kb;
     }
+  }
+
+  /** A store over the built-in notes, which are our own and within any cap. */
+  private static ofSeed(
+    path: string | undefined,
+    caps: { maxNotes: number; maxNoteChars: number },
+  ): KnowledgeBase {
+    const seed = seedNotes();
+    return new KnowledgeBase(path, seed, [...seed], caps);
   }
 
   list(): Note[] {
@@ -183,6 +213,11 @@ export class KnowledgeBase {
    * list unchanged - if the write fails or a cap is hit. Adds are serialized
    * so each one is validated against, and written on top of, the notes
    * committed before it.
+   *
+   * The count cap is on the served notes: a file that already holds more than
+   * the caps allow is full by definition, and one holding notes only the size
+   * cap held back has room the store may use. Either way the held-back notes
+   * go back to disk untouched.
    */
   add(input: { title: string; body: string; tags?: string[] }): Promise<Note> {
     return this.serialize(async () => {
@@ -197,9 +232,11 @@ export class KnowledgeBase {
         createdAt: new Date().toISOString(),
       };
       this.checkSize(note);
-      const next = [...this.notes, note];
-      await this.writeAtomic(next);
-      this.notes = next;
+      const notes = [...this.notes, note];
+      const stored = [...this.stored, note];
+      await this.writeAtomic(stored);
+      this.notes = notes;
+      this.stored = stored;
       return note;
     });
   }
@@ -226,8 +263,10 @@ export class KnowledgeBase {
 
       const notes = [...this.notes];
       notes[index] = next;
-      await this.writeAtomic(notes);
+      const stored = this.stored.map((n) => (n.id === id ? next : n));
+      await this.writeAtomic(stored);
       this.notes = notes;
+      this.stored = stored;
       return next;
     });
   }
@@ -238,8 +277,10 @@ export class KnowledgeBase {
       const note = this.notes.find((n) => n.id === id);
       if (!note) throw new NoteNotFound(id);
       const notes = this.notes.filter((n) => n.id !== id);
-      await this.writeAtomic(notes);
+      const stored = this.stored.filter((n) => n.id !== id);
+      await this.writeAtomic(stored);
       this.notes = notes;
+      this.stored = stored;
       return note;
     });
   }
@@ -265,7 +306,7 @@ export class KnowledgeBase {
   }
 
   private flush(): Promise<void> {
-    return this.writeAtomic(this.notes);
+    return this.writeAtomic(this.stored);
   }
 
   /** Writes `notes` to a temp file beside the store and renames it into place. */
@@ -336,8 +377,10 @@ function noteSize(note: { title: string; body: string; tags: string[] }): number
  *
  * Notes past the count cap are the newest ones, so what survives is what the
  * store would have accepted in the first place, and an oversized note goes
- * whatever its position. The file itself is left exactly as it is: raising the
- * cap again brings everything back, and nothing is lost to a setting.
+ * whatever its position. What is dropped here is dropped from the *reads*: the
+ * store keeps the whole file as its write set and puts the held-back notes back
+ * on disk with every mutation, so raising the cap again brings everything back
+ * and nothing is lost to a setting.
  */
 function withinCaps(
   notes: Note[],

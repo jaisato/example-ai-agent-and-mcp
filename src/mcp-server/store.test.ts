@@ -261,6 +261,47 @@ describe("KnowledgeBase caps", () => {
     const raised = await KnowledgeBase.open(path, { maxNotes: 10, maxNoteChars: 1000 });
     expect(raised.list()).toHaveLength(4);
   });
+
+  /**
+   * "The file is unchanged" has to survive the first write, or the caps are
+   * not hiding notes but deleting them on a delay. Capping the reads and then
+   * writing back the capped list did exactly that: one kb_update, kb_delete
+   * or kb_add replaced the file with the served subset, and raising the limit
+   * afterwards brought back nothing.
+   */
+  it("writes the held-back notes back to disk when a mutation rewrites the file", async () => {
+    const path = join(dir, "kb.json");
+    const stored = (id: number, body: string) => ({
+      id: `0000000${id}-0000-4000-8000-00000000000${id}`,
+      title: `n${id}`,
+      body,
+      tags: [],
+      createdAt: "2024-01-01T00:00:00.000Z",
+    });
+    await writeFile(
+      path,
+      JSON.stringify({
+        notes: [stored(1, "ok"), stored(2, "x".repeat(50)), stored(3, "ok"), stored(4, "ok")],
+      }),
+      "utf8",
+    );
+
+    // n2 is over the size cap and n4 past the count cap: neither is served.
+    const kb = await KnowledgeBase.open(path, { maxNotes: 2, maxNoteChars: 10, onWarn: vi.fn() });
+    expect(kb.list().map((n) => n.title)).toEqual(["n1", "n3"]);
+
+    await kb.update(kb.list()[0]!.id, { title: "n1x" });
+    await kb.remove(kb.list()[1]!.id);
+    // Removing a served note frees a slot, so the add is accepted.
+    await kb.add({ title: "n5", body: "ok" });
+
+    expect((await notesOnDisk(path)).map((n) => n.title)).toEqual(["n1x", "n2", "n4", "n5"]);
+
+    // Which is what the promise in the warning is worth: raise the caps and
+    // everything that was only hidden is served again.
+    const raised = await KnowledgeBase.open(path, { maxNotes: 10, maxNoteChars: 1000 });
+    expect(raised.list().map((n) => n.title)).toEqual(["n1x", "n2", "n4", "n5"]);
+  });
 });
 
 describe("KnowledgeBase.add", () => {

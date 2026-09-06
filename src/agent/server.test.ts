@@ -1148,6 +1148,52 @@ describe("tasks evicted while in flight", () => {
     expect(agentReply.parts[0].text).toBe("late but correct");
     expect(res.body.result.artifacts).toHaveLength(1);
   });
+
+  /**
+   * A store that cannot write is not a store that dropped the task, and the
+   * detached copy above must not cover for it: the task is still there, still
+   * `working`, and answering `completed` hands the client a state every later
+   * tasks/get contradicts.
+   */
+  function storeThatCannotWrite(): { tasks: InMemoryTaskStore; created: string[] } {
+    const tasks = new InMemoryTaskStore();
+    const created: string[] = [];
+    const create = tasks.create.bind(tasks);
+    vi.spyOn(tasks, "create").mockImplementation((input) => {
+      const task = create(input);
+      created.push(task.id);
+      return task;
+    });
+    vi.spyOn(tasks, "appendMessage").mockImplementation(() => {
+      throw new Error("database is locked");
+    });
+    return { tasks, created };
+  }
+
+  it("does not report an answer the store refused to record", async () => {
+    const { tasks, created } = storeThatCannotWrite();
+    const { app } = makeApp({ tasks });
+
+    const res = await request(app).post("/").send(sendMessage());
+
+    expect(res.status).toBe(200);
+    expect(res.body.result).toBeUndefined();
+    expect(res.body.error.code).toBe(-32603);
+    expect(tasks.get(created[0]!)?.status.state).toBe("working");
+  });
+
+  it("ends the stream with a failure when the store refused to record the answer", async () => {
+    const { tasks } = storeThatCannotWrite();
+    const url = await listen(makeApp({ tasks }).app);
+
+    const events = await collectStream(url, streamMessage());
+
+    const last = results(events).at(-1);
+    expect(last).toMatchObject({ kind: "status-update", final: true });
+    expect(last).toHaveProperty("status.state", "failed");
+    // And no artifact was announced for an answer nothing recorded.
+    expect(results(events).some((e) => e.kind === "artifact-update")).toBe(false);
+  });
 });
 
 describe("bearer auth (flag-gated)", () => {

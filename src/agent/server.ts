@@ -711,7 +711,15 @@ async function handleMessageStream(
       emit(statusUpdate(failTask(ctx, task, err), true));
       return;
     }
-    const done = completeTask(ctx, task, result, artifactId);
+    let done: { task: Task; artifact: Artifact };
+    try {
+      done = completeTask(ctx, task, result, artifactId);
+    } catch (err) {
+      // The store would not record the answer. The stream is open, so the
+      // client hears about it the same way it hears about an executor failure.
+      emit(statusUpdate(failTask(ctx, task, err), true));
+      return;
+    }
     if (done.task.status.state === "completed") emit(artifactFinal(done.task, done.artifact));
     emit(statusUpdate(done.task, true));
   } finally {
@@ -730,6 +738,11 @@ async function handleMessageStream(
  * A task already in a terminal state keeps it: a `tasks/cancel` that landed
  * just as the model finished means the answer is not wanted, and the state
  * machine forbids resurrecting a finished task in any case.
+ *
+ * A store that simply could not write - rather than one that no longer holds
+ * the task - throws out of here. That is not eviction, and answering
+ * `completed` for a task the store still has in `working` is a state no
+ * subsequent `tasks/get` would agree with.
  */
 function completeTask(
   ctx: RpcContext,
@@ -780,16 +793,36 @@ function completeTask(
     ctx.tasks.setArtifacts(task.id, [artifact]);
     return { task: ctx.tasks.setStatus(task.id, "completed"), artifact };
   } catch (err) {
-    ctx.logger.warn({ err, taskId: task.id }, "task evicted while in flight; answering anyway");
-    return {
-      task: {
-        ...task,
-        status: { state: "completed", timestamp: nowIso() },
-        history: [...task.history, agentMessage],
-        artifacts: [artifact],
-      },
-      artifact,
-    };
+    // Retention swept the task while the executor ran. The answer is real and
+    // `tasks/get` will not serve it, so hand back a detached copy.
+    if (err instanceof UnknownTask) {
+      ctx.logger.warn({ err, taskId: task.id }, "task evicted while in flight; answering anyway");
+      return {
+        task: {
+          ...task,
+          status: { state: "completed", timestamp: nowIso() },
+          history: [...task.history, agentMessage],
+          artifacts: [artifact],
+        },
+        artifact,
+      };
+    }
+
+    // A `tasks/cancel` landed between the read above and these writes.
+    const stored = ctx.tasks.get(task.id);
+    if (stored && TERMINAL_STATES.has(stored.status.state)) {
+      ctx.logger.info(
+        { taskId: task.id, state: stored.status.state },
+        "answer discarded: the task finished while it was being written",
+      );
+      return { task: stored, artifact };
+    }
+
+    // Anything else is the store refusing to write - a full disk, a locked
+    // SQLite file. The task is still there and still `working`, so reporting
+    // `completed` would hand the client a state no later tasks/get agrees
+    // with. Let it travel as the failure it is.
+    throw err;
   }
 }
 

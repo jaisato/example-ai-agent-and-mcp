@@ -123,8 +123,10 @@ the caller paid for all of it to answer a question about one note.
 
 The caps also apply when the store is opened: a file written under a higher
 limit is served up to them, with a warning naming how much is held back and
-which limit to raise. The file is never rewritten to fit, so nothing is lost to
-a setting.
+which limit to raise. A held-back note is hidden from the reads, never dropped
+from the write set: the next `kb_add`, `kb_update` or `kb_delete` writes it back
+out with the rest, so raising the limit brings it back and nothing is lost to a
+setting.
 
 A missing id is a tool error naming the id (`No note with id …`), not a crash
 and not a silent no-op. A write that fails for any other reason answers "The

@@ -292,8 +292,10 @@ validation — and the HTTP status policy are described in
   without bound. `kb_update` re-checks the cap, so a note cannot be edited past
   it either, and every write is serialised and atomic (temp file + rename).
   The caps apply on load too: a file written under a higher limit is served up
-  to them, with a warning saying how much is being held back — the file itself
-  is left alone, so raising the limit brings it all back. And `kb_list` hands
+  to them, with a warning saying how much is being held back. What is held back
+  is held back from the _reads_ — the store keeps the whole file as its write
+  set and puts those notes back with every change — so raising the limit brings
+  it all back rather than finding them deleted. And `kb_list` hands
   out one page at a time (20 by default, 50 at most), because "every note" is
   as many as the store holds, each as long as the cap allows.
 - **Notes are also resources.** `kb://notes/{id}` is listable and readable over
