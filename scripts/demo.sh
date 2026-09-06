@@ -81,3 +81,8 @@ npm run -s client -- 'Save a note titled "Demo" with body "It works!" and tags [
 echo
 echo "=== Q3: 'List all notes' ==="
 npm run -s client -- "List all notes in the knowledge base."
+
+echo
+echo "=== Q4 (streamed): 'Summarise every note.' ==="
+# Same work as above over message/stream: the answer prints as it is produced.
+npm run -s client -- --stream "Summarise every note in the knowledge base in one sentence."

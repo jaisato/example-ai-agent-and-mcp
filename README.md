@@ -172,14 +172,15 @@ scripts/
 
 ## Why these dependencies
 
-| Concern             | Library                                                                                | Why                                                    |
-| ------------------- | -------------------------------------------------------------------------------------- | ------------------------------------------------------ |
-| MCP client + server | [`@modelcontextprotocol/sdk`](https://www.npmjs.com/package/@modelcontextprotocol/sdk) | Official SDK, handles framing, schema, lifecycle       |
-| LLM                 | [`@anthropic-ai/sdk`](https://www.npmjs.com/package/@anthropic-ai/sdk)                 | First-class tool-use API matches MCP cleanly           |
-| HTTP                | `express`                                                                              | Boring, well-known, minimal surface for JSON-RPC       |
-| Schema              | `zod`                                                                                  | MCP SDK consumes zod schemas for tool input validation |
-| Logging             | `pino` + `pino-pretty`                                                                 | Structured logs without overhead                       |
-| Dev runtime         | `tsx`                                                                                  | Run TypeScript directly; easier to hack on             |
+| Concern             | Library                                                                                | Why                                                                                                                                                                                       |
+| ------------------- | -------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| MCP client + server | [`@modelcontextprotocol/sdk`](https://www.npmjs.com/package/@modelcontextprotocol/sdk) | Official SDK, handles framing, schema, lifecycle                                                                                                                                          |
+| LLM                 | [`@anthropic-ai/sdk`](https://www.npmjs.com/package/@anthropic-ai/sdk)                 | First-class tool-use API matches MCP cleanly                                                                                                                                              |
+| HTTP                | `express`                                                                              | Boring, well-known, minimal surface for JSON-RPC                                                                                                                                          |
+| Schema              | `zod`                                                                                  | MCP SDK consumes zod schemas for tool input validation                                                                                                                                    |
+| Logging             | `pino` + `pino-pretty`                                                                 | Structured logs without overhead                                                                                                                                                          |
+| Task persistence    | `better-sqlite3`                                                                       | Opt-in `A2A_TASK_STORE=sqlite`; ships musl and glibc prebuilds, no install script, so `npm ci --ignore-scripts` and the Alpine image both work. Loaded only when that backend is selected |
+| Dev runtime         | `tsx`                                                                                  | Run TypeScript directly; easier to hack on                                                                                                                                                |
 
 A2A is implemented by hand (one Express file, `agent/server.ts`) because the
 spec is small and the educational value of seeing the JSON-RPC layer is the
