@@ -4,6 +4,7 @@ import type {
   Message as ModelMessage,
   MessageCreateParamsNonStreaming,
   MessageParam,
+  MessageStreamEvent,
   StopReason,
   Tool,
   ToolResultBlockParam,
@@ -79,6 +80,29 @@ export interface ExecutorResult {
   truncated: boolean;
 }
 
+/**
+ * Progress notifications a caller can observe while `run()` works, in order:
+ * a `turn_start` before every model call, `text` deltas as the model streams
+ * that turn's answer, `tool_call` / `tool_result` around every MCP call. The
+ * text of a turn that ends in a tool call is not part of the final answer, so
+ * an observer accumulating deltas resets at each `turn_start`.
+ */
+export type ExecutorEvent =
+  | { type: "turn_start"; turn: number }
+  | { type: "text"; delta: string }
+  | { type: "tool_call"; name: string }
+  | { type: "tool_result"; name: string; isError: boolean };
+
+export interface ExecutorRunOptions {
+  /** Aborts the run; the executor combines it with its own deadline. */
+  signal?: AbortSignal;
+  /**
+   * When set, model calls use the streaming API and the observer receives
+   * events as they happen. Without it, calls are plain request/response.
+   */
+  onEvent?: (event: ExecutorEvent) => void;
+}
+
 export type ExecutorAbortReason = "timeout" | "canceled";
 
 /**
@@ -130,24 +154,29 @@ export class AgentExecutor {
    * the run instead of outliving it. Rejects with ExecutorAbortedError when
    * that signal fires.
    */
-  async run(userText: string, opts: { signal?: AbortSignal } = {}): Promise<ExecutorResult> {
+  async run(userText: string, opts: ExecutorRunOptions = {}): Promise<ExecutorResult> {
     const signal = this.deadline(opts.signal);
     try {
-      return await this.loop(userText, signal);
+      return await this.loop(userText, signal, opts.onEvent);
     } catch (err) {
       if (signal.aborted) throw this.aborted(signal, err);
       throw err;
     }
   }
 
-  private async loop(userText: string, signal: AbortSignal): Promise<ExecutorResult> {
+  private async loop(
+    userText: string,
+    signal: AbortSignal,
+    onEvent?: (event: ExecutorEvent) => void,
+  ): Promise<ExecutorResult> {
     const tools = await this.buildTools(signal);
     const messages: MessageParam[] = [{ role: "user", content: userText }];
     const toolCalls: ExecutorResult["toolCalls"] = [];
 
     for (let turn = 0; turn < this.maxToolTurns; turn++) {
       signal.throwIfAborted();
-      const response = await this.create({ tools, messages }, signal);
+      onEvent?.({ type: "turn_start", turn });
+      const response = await this.create({ tools, messages }, signal, onEvent);
       this.logger.debug({ stop_reason: response.stop_reason, turn }, "Claude response");
       messages.push({ role: "assistant", content: response.content });
 
@@ -170,7 +199,7 @@ export class AgentExecutor {
 
       const toolResults: ToolResultBlockParam[] = [];
       for (const use of toolUses) {
-        toolResults.push(await this.invoke(use, toolCalls, signal));
+        toolResults.push(await this.invoke(use, toolCalls, signal, onEvent));
       }
       messages.push({ role: "user", content: toolResults });
     }
@@ -183,10 +212,20 @@ export class AgentExecutor {
       { turns: this.maxToolTurns },
       "tool-use budget exhausted; forcing a final answer",
     );
-    const final = await this.create({ tools, messages, tool_choice: { type: "none" } }, signal);
+    onEvent?.({ type: "turn_start", turn: this.maxToolTurns });
+    const final = await this.create(
+      { tools, messages, tool_choice: { type: "none" } },
+      signal,
+      onEvent,
+    );
     return this.finish(final, toolCalls);
   }
 
+  /**
+   * One model call. With an observer the streaming API is used and text deltas
+   * are forwarded as they arrive; the complete message is still what the loop
+   * works from (`finalMessage()` assembles it), so both paths behave the same.
+   */
   private create(
     params: {
       tools: Tool[];
@@ -194,28 +233,42 @@ export class AgentExecutor {
       tool_choice?: MessageCreateParamsNonStreaming["tool_choice"];
     },
     signal: AbortSignal,
+    onEvent?: (event: ExecutorEvent) => void,
   ): Promise<ModelMessage> {
-    return this.anthropic.messages.create(
-      {
-        model: this.model,
-        max_tokens: this.maxTokens,
-        system: SYSTEM_PROMPT,
-        ...params,
-      },
-      { signal },
-    );
+    const body: MessageCreateParamsNonStreaming = {
+      model: this.model,
+      max_tokens: this.maxTokens,
+      system: SYSTEM_PROMPT,
+      ...params,
+    };
+    if (!onEvent) return this.anthropic.messages.create(body, { signal });
+
+    const stream = this.anthropic.messages.stream(body, { signal });
+    // `finish()` joins text blocks with a newline; mirror that boundary in the
+    // deltas so a client accumulating them ends up with the same text.
+    let textBlocks = 0;
+    stream.on("streamEvent", (event: MessageStreamEvent) => {
+      if (event.type === "content_block_start" && event.content_block.type === "text") {
+        if (textBlocks++ > 0) onEvent({ type: "text", delta: "\n" });
+      } else if (event.type === "content_block_delta" && event.delta.type === "text_delta") {
+        if (event.delta.text) onEvent({ type: "text", delta: event.delta.text });
+      }
+    });
+    return stream.finalMessage();
   }
 
   private async invoke(
     use: ToolUseBlock,
     toolCalls: ExecutorResult["toolCalls"],
     signal: AbortSignal,
+    onEvent?: (event: ExecutorEvent) => void,
   ): Promise<ToolResultBlockParam> {
     const args = asArgs(use.input);
     // Arguments can carry whatever the user typed, so they stay out of the
     // default log level.
     this.logger.info({ tool: use.name }, "calling MCP tool");
     this.logger.debug({ tool: use.name, args }, "MCP tool arguments");
+    onEvent?.({ type: "tool_call", name: use.name });
 
     let output: string;
     let isError = false;
@@ -229,6 +282,7 @@ export class AgentExecutor {
       isError = true;
     }
     toolCalls.push({ name: use.name, input: args, output });
+    onEvent?.({ type: "tool_result", name: use.name, isError });
     return { type: "tool_result", tool_use_id: use.id, content: output, is_error: isError };
   }
 

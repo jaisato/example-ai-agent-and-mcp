@@ -15,12 +15,27 @@ import type {
   JsonRpcRequest,
   JsonRpcResponse,
   Message,
+  StreamResult,
   Task,
   TaskState,
 } from "../shared/types.js";
-import { ExecutorAbortedError, type AgentExecutor, type ExecutorResult } from "./executor.js";
+import {
+  ExecutorAbortedError,
+  type AgentExecutor,
+  type ExecutorEvent,
+  type ExecutorResult,
+} from "./executor.js";
 import type { MessageSendParamsInput } from "./rpc-schemas.js";
 import { formatIssues, messageSendParamsSchema, tasksGetParamsSchema } from "./rpc-schemas.js";
+import { RunRegistry } from "./runs.js";
+import {
+  artifactChunk,
+  artifactFinal,
+  DEFAULT_KEEP_ALIVE_MS,
+  openSse,
+  progressMessage,
+  statusUpdate,
+} from "./stream.js";
 import type { TaskStore } from "./task-store.js";
 
 /** Longest accepted `JSON.stringify(params.message)`, in characters. */
@@ -59,6 +74,12 @@ export interface SecurityOptions {
   trustProxy?: boolean | number | string;
 }
 
+/** Tuning for `message/stream`; the defaults are right for anything but tests. */
+export interface StreamingOptions {
+  /** Interval between SSE keep-alive comments (default DEFAULT_KEEP_ALIVE_MS). */
+  keepAliveMs?: number;
+}
+
 /** Answers `/readyz`: whether the agent can serve a request right now, and if not, why. */
 export type ReadinessProbe = () => { ready: true } | { ready: false; reason: string };
 
@@ -68,6 +89,7 @@ export interface BuildServerOpts {
   tasks: TaskStore;
   logger: Logger;
   security?: SecurityOptions;
+  streaming?: StreamingOptions;
   /** Defaults to "always ready". `agent/index.ts` wires the MCP connection state in. */
   readiness?: ReadinessProbe;
 }
@@ -88,8 +110,11 @@ interface RpcContext {
   executor: AgentExecutor;
   tasks: TaskStore;
   logger: Logger;
+  /** The executor runs in flight, so a task can be stopped by id. */
+  runs: RunRegistry;
   maxInputChars: number;
   maxParts: number;
+  keepAliveMs: number;
 }
 
 /**
@@ -99,7 +124,7 @@ interface RpcContext {
  *   GET  /readyz                   → readiness: dependencies are up (public)
  *   POST /                         → JSON-RPC 2.0 endpoint (optionally secured)
  *
- * Methods implemented: `message/send`, `tasks/get`.
+ * Methods implemented: `message/send`, `message/stream` (SSE), `tasks/get`.
  *
  * HTTP status policy: the HTTP layer only reports transport outcomes. A body
  * that reached the JSON-RPC layer is always answered 200 with a JSON-RPC
@@ -116,6 +141,7 @@ export function buildServer({
   tasks,
   logger,
   security,
+  streaming,
   readiness,
 }: BuildServerOpts): Express {
   const sec = security ?? {};
@@ -125,8 +151,10 @@ export function buildServer({
     executor,
     tasks,
     logger,
+    runs: new RunRegistry(),
     maxInputChars: sec.maxInputChars ?? DEFAULT_MAX_INPUT_CHARS,
     maxParts: sec.maxParts ?? DEFAULT_MAX_PARTS,
+    keepAliveMs: streaming?.keepAliveMs ?? DEFAULT_KEEP_ALIVE_MS,
   };
 
   const app = express();
@@ -207,6 +235,16 @@ export function buildServer({
           return;
         }
         res.json(responses);
+        return;
+      }
+
+      // A streamed answer takes over the response: it is SSE, not one JSON
+      // document, so it cannot share the batch path above or the envelope path
+      // below. Only a request (with an id) can be streamed - a notification has
+      // nobody to stream to and is refused by callMethod like any other.
+      const parsed = parseCall(body);
+      if (parsed.ok && !parsed.notification && parsed.request.method === "message/stream") {
+        await handleMessageStream(parsed.request, ctx, res);
         return;
       }
 
@@ -363,6 +401,14 @@ async function callMethod(request: JsonRpcRequest, ctx: RpcContext): Promise<Jso
         }
         return rpcOk(id, await handleMessageSend(parsed.data, ctx));
       }
+      case "message/stream":
+        // Only reachable inside a batch or as a notification: a stream needs a
+        // response of its own to flow through (see buildServer).
+        return rpcError(
+          id,
+          -32600,
+          "Invalid Request: message/stream must be a single request, not batched or a notification",
+        );
       case "tasks/get": {
         const parsed = tasksGetParamsSchema.safeParse(params);
         if (!parsed.success) {
@@ -388,10 +434,18 @@ async function callMethod(request: JsonRpcRequest, ctx: RpcContext): Promise<Jso
   }
 }
 
-async function handleMessageSend(params: MessageSendParamsInput, ctx: RpcContext): Promise<Task> {
-  // Shape, role and "has usable text" are all settled by the schema before the
-  // request reaches here, so this body only deals with the size budget, which
-  // is configuration rather than protocol.
+/** What a validated `message/send` or `message/stream` request asks for. */
+interface PreparedMessage {
+  userMessage: Message;
+  userText: string;
+}
+
+/**
+ * Applies the size budget to a message the schema already accepted. Shape, role
+ * and "has usable text" are settled by the schema before the request reaches
+ * here, so this only deals with configuration rather than protocol.
+ */
+function prepareMessage(params: MessageSendParamsInput, ctx: RpcContext): PreparedMessage {
   const userMessage: Message = params.message;
   if (userMessage.parts.length > ctx.maxParts) {
     throw new JsonRpcError(-32602, `user message has more than ${ctx.maxParts} parts`);
@@ -407,17 +461,145 @@ async function handleMessageSend(params: MessageSendParamsInput, ctx: RpcContext
     .map((p) => p.text)
     .join("\n")
     .trim();
+  return { userMessage, userText };
+}
+
+async function handleMessageSend(params: MessageSendParamsInput, ctx: RpcContext): Promise<Task> {
+  const { userMessage, userText } = prepareMessage(params, ctx);
 
   const task = ctx.tasks.create({ contextId: userMessage.contextId, userMessage });
   ctx.tasks.setStatus(task.id, "working");
 
+  const run = ctx.runs.start(task.id);
   let result: ExecutorResult;
   try {
-    result = await ctx.executor.run(userText);
+    result = await ctx.executor.run(userText, { signal: run.signal });
   } catch (err) {
     return failTask(ctx, task, err);
+  } finally {
+    ctx.runs.finish(task.id);
   }
 
+  return completeTask(ctx, task, result).task;
+}
+
+/**
+ * `message/stream`: the same work as `message/send`, delivered as it happens.
+ *
+ * The response is an SSE stream whose every `data:` line is a JSON-RPC response
+ * envelope carrying the request's `id`, so a client can correlate the stream
+ * with the call that opened it. The events, in order:
+ *
+ *   1. the `Task` itself, in state `submitted` - the client learns its id and
+ *      contextId before any work starts;
+ *   2. a `status-update` for `working`, and one per tool call in between,
+ *      carrying an interim agent message;
+ *   3. `artifact-update` chunks as the model streams its answer;
+ *   4. the complete `artifact-update` (`lastChunk: true`) when the run succeeded;
+ *   5. the terminal `status-update` (`completed`, `failed` or `canceled`) with
+ *      `final: true`, which is always the last event.
+ *
+ * A client that hangs up aborts the run, and the task ends `canceled`.
+ */
+async function handleMessageStream(
+  request: JsonRpcRequest,
+  ctx: RpcContext,
+  res: Response,
+): Promise<void> {
+  const { id } = request;
+  const parsed = messageSendParamsSchema.safeParse(request.params);
+  if (!parsed.success) {
+    res.json(rpcError(id, -32602, `Invalid params: ${formatIssues(parsed.error)}`));
+    return;
+  }
+  let prepared: PreparedMessage;
+  let task: Task;
+  try {
+    prepared = prepareMessage(parsed.data, ctx);
+    task = ctx.tasks.create({
+      contextId: prepared.userMessage.contextId,
+      userMessage: prepared.userMessage,
+    });
+  } catch (err) {
+    // Nothing has been streamed yet, so the error travels as a plain envelope.
+    if (err instanceof JsonRpcError) {
+      res.json(rpcError(id, err.code, err.message));
+      return;
+    }
+    ctx.logger.error({ err, method: "message/stream" }, "JSON-RPC handler failed");
+    res.json(rpcError(id, -32603, "Internal error"));
+    return;
+  }
+
+  const sse = openSse(res, { keepAliveMs: ctx.keepAliveMs });
+  const emit = (result: StreamResult) => sse.send(rpcOk(id, result));
+  emit(task);
+
+  const run = ctx.runs.start(task.id);
+  // The client is gone: there is nobody left to answer, so stop paying for the
+  // run. Going through the registry means a run already finished (and removed)
+  // is not aborted, and that the reason reads the same as a `tasks/cancel`.
+  res.on("close", () => {
+    ctx.runs.abort(task.id, "client disconnected");
+  });
+
+  try {
+    const working = ctx.tasks.setStatus(task.id, "working");
+    emit(statusUpdate(working, false));
+
+    const artifactId = randomUUID();
+    let appendNext = false;
+    const onEvent = (event: ExecutorEvent) => {
+      switch (event.type) {
+        case "turn_start":
+          appendNext = false;
+          break;
+        case "text":
+          emit(artifactChunk(task, artifactId, event.delta, appendNext));
+          appendNext = true;
+          break;
+        case "tool_call":
+          emit(
+            statusUpdate(working, false, {
+              message: progressMessage(task, `Calling tool ${event.name}`),
+              metadata: { tool: event.name },
+            }),
+          );
+          break;
+        case "tool_result":
+          break;
+      }
+    };
+
+    let result: ExecutorResult;
+    try {
+      result = await ctx.executor.run(prepared.userText, { signal: run.signal, onEvent });
+    } catch (err) {
+      emit(statusUpdate(failTask(ctx, task, err), true));
+      return;
+    }
+    const done = completeTask(ctx, task, result, artifactId);
+    if (done.task.status.state === "completed") emit(artifactFinal(done.task, done.artifact));
+    emit(statusUpdate(done.task, true));
+  } finally {
+    ctx.runs.finish(task.id);
+    sse.close();
+  }
+}
+
+/**
+ * Records the executor's answer on the task: agent message, artifact,
+ * `completed`. Returns the task as stored, or - when the store dropped the task
+ * while the executor ran (an unfinished task outliving A2A_ACTIVE_TASK_GRACE_MS)
+ * - a detached copy carrying the answer, so the caller still gets it even
+ * though `tasks/get` no longer will.
+ */
+function completeTask(
+  ctx: RpcContext,
+  task: Task,
+  result: ExecutorResult,
+  artifactId = randomUUID(),
+): { task: Task; artifact: Artifact } {
   const agentMessage: Message = {
     messageId: randomUUID(),
     role: "agent",
@@ -426,7 +608,7 @@ async function handleMessageSend(params: MessageSendParamsInput, ctx: RpcContext
     contextId: task.contextId,
   };
   const artifact: Artifact = {
-    artifactId: randomUUID(),
+    artifactId,
     name: "answer",
     parts: [
       { kind: "text", text: result.text },
@@ -445,18 +627,17 @@ async function handleMessageSend(params: MessageSendParamsInput, ctx: RpcContext
   try {
     ctx.tasks.appendMessage(task.id, agentMessage);
     ctx.tasks.setArtifacts(task.id, [artifact]);
-    return ctx.tasks.setStatus(task.id, "completed");
+    return { task: ctx.tasks.setStatus(task.id, "completed"), artifact };
   } catch (err) {
-    // Only reachable when retention dropped the task while the executor ran
-    // (an unfinished task outliving A2A_ACTIVE_TASK_GRACE_MS). The answer
-    // exists, so the caller gets it - detached from the store, so it cannot be
-    // fetched again via tasks/get, which is the lesser loss.
     ctx.logger.warn({ err, taskId: task.id }, "task evicted while in flight; answering anyway");
     return {
-      ...task,
-      status: { state: "completed", timestamp: nowIso() },
-      history: [...task.history, agentMessage],
-      artifacts: [artifact],
+      task: {
+        ...task,
+        status: { state: "completed", timestamp: nowIso() },
+        history: [...task.history, agentMessage],
+        artifacts: [artifact],
+      },
+      artifact,
     };
   }
 }

@@ -24,6 +24,7 @@ import {
   type SecurityOptions,
 } from "./server.js";
 import { createShutdown, type Shutdown } from "./shutdown.js";
+import { DEFAULT_KEEP_ALIVE_MS } from "./stream.js";
 import { TaskStore } from "./task-store.js";
 
 /** How long a shutdown may take before the process gives up waiting and exits 1. */
@@ -101,6 +102,9 @@ export async function startAgent(deps: AgentDeps = {}): Promise<RunningAgent> {
       tasks,
       logger,
       security,
+      // Keep-alive comments hold a `message/stream` connection open through
+      // proxies that drop idle sockets while the model is still thinking.
+      streaming: { keepAliveMs: numberEnv(env.A2A_STREAM_KEEPALIVE_MS, DEFAULT_KEEP_ALIVE_MS) },
       // The MCP child is the one dependency a request cannot do without.
       readiness: () =>
         mcp.isHealthy() ? { ready: true } : { ready: false, reason: "MCP server not connected" },

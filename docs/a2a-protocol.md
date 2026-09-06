@@ -6,19 +6,19 @@ are implemented internally. Spec: <https://a2aproject.github.io/A2A/>.
 
 ## What this repo implements
 
-| Surface        | Endpoint                      | Notes                                           |
-| -------------- | ----------------------------- | ----------------------------------------------- |
-| Agent Card     | `GET /.well-known/agent.json` | Discovery + skill catalog (+ `securitySchemes`) |
-| Liveness       | `GET /healthz`                | The process answers; not part of the spec       |
-| Readiness      | `GET /readyz`                 | 503 while the MCP tool server is not connected  |
-| RPC            | `POST /`                      | JSON-RPC 2.0: requests, notifications, batches  |
-| `message/send` | RPC method                    | Synchronous turn; returns a `Task`              |
-| `tasks/get`    | RPC method                    | Fetch the latest state of a task                |
+| Surface          | Endpoint                      | Notes                                           |
+| ---------------- | ----------------------------- | ----------------------------------------------- |
+| Agent Card       | `GET /.well-known/agent.json` | Discovery + skill catalog (+ `securitySchemes`) |
+| Liveness         | `GET /healthz`                | The process answers; not part of the spec       |
+| Readiness        | `GET /readyz`                 | 503 while the MCP tool server is not connected  |
+| RPC              | `POST /`                      | JSON-RPC 2.0: requests, notifications, batches  |
+| `message/send`   | RPC method                    | Synchronous turn; returns a `Task`              |
+| `message/stream` | RPC method                    | Same turn over SSE; `text/event-stream`         |
+| `tasks/get`      | RPC method                    | Fetch the latest state of a task                |
 
 Not implemented (left as exercises):
 
-- `message/stream` (SSE — the streaming variant)
-- `tasks/cancel`, `tasks/resubscribe`
+- `tasks/resubscribe`
 - Push notifications
 
 ## JSON-RPC 2.0 over HTTP
@@ -70,7 +70,7 @@ Returned at `/.well-known/agent.json`:
   "url": "http://localhost:4000",
   "version": "0.1.0",
   "protocolVersion": "0.2.0",
-  "capabilities": { "streaming": false, "pushNotifications": false },
+  "capabilities": { "streaming": true, "pushNotifications": false },
   "defaultInputModes": ["text"],
   "defaultOutputModes": ["text"],
   "skills": [
@@ -83,6 +83,65 @@ Returned at `/.well-known/agent.json`:
 The `skills` array is what makes A2A interesting for orchestration: a
 discovery service or a planning agent can read it and decide which agent to
 delegate to.
+
+## `message/stream` (SSE)
+
+`message/stream` takes the same `params` as `message/send` and does the same
+work, but answers `Content-Type: text/event-stream` instead of one JSON
+document. Every `data:` line is a complete **JSON-RPC response envelope**
+carrying the request's `id`, so a client correlates the stream with the call
+that opened it:
+
+```
+data: {"jsonrpc":"2.0","id":"1","result":{"kind":"task","id":"task-…","status":{"state":"submitted",…},…}}
+
+data: {"jsonrpc":"2.0","id":"1","result":{"kind":"status-update","taskId":"task-…","status":{"state":"working",…},"final":false}}
+
+: keep-alive
+
+data: {"jsonrpc":"2.0","id":"1","result":{"kind":"artifact-update","artifact":{"artifactId":"a-…","name":"answer","parts":[{"kind":"text","text":"A2A "}]},"append":false,"lastChunk":false}}
+
+data: {"jsonrpc":"2.0","id":"1","result":{"kind":"artifact-update","artifact":{…,"parts":[{"kind":"text","text":"is…"}]},"append":true,"lastChunk":false}}
+
+data: {"jsonrpc":"2.0","id":"1","result":{"kind":"artifact-update","artifact":{…complete…},"append":false,"lastChunk":true}}
+
+data: {"jsonrpc":"2.0","id":"1","result":{"kind":"status-update","status":{"state":"completed",…},"final":true}}
+```
+
+Rules a client can rely on:
+
+- The **first** event is the `Task` itself, in state `submitted`: it carries the
+  `id` and `contextId` before any work starts.
+- `status-update` events follow the task through `working` (once, plus one per
+  tool call, carrying an interim agent message and `metadata.tool`) to exactly
+  one terminal state — `completed`, `failed` or `canceled`.
+- Exactly one event has `final: true`, and it is the last one.
+- `artifact-update` chunks stream the answer as the model produces it:
+  `append: false` starts the artifact under that `artifactId`, `append: true`
+  extends it. A new model turn (after a tool call) starts over with
+  `append: false`, because the text of an earlier turn ("let me look that up")
+  is not part of the answer.
+- The complete artifact arrives once with `lastChunk: true` — it is the answer
+  of record, and it also carries the `data` part with `toolCalls`, `stopReason`
+  and `truncated`. A run that failed or was canceled sends no such artifact.
+- Comment lines (`: keep-alive`) go out every 15 s while the stream is idle, so
+  proxies with an idle timeout do not drop a long model call. They are not
+  events; a spec-compliant SSE parser skips them.
+- **Hanging up cancels the run.** The agent aborts the model and MCP calls and
+  the task ends `canceled`, retrievable with `tasks/get`.
+
+Errors are reported the same way as everywhere else, but _where_ depends on how
+far the request got. If validation fails, nothing has been streamed yet and the
+answer is one ordinary JSON envelope (`-32602`). Once the stream is open, a
+failure ends it with a terminal `status-update` instead: the transport already
+committed to 200 + SSE. Because a stream needs a response of its own to flow
+through, `message/stream` is refused inside a batch and as a notification.
+
+The bundled CLI client speaks it with `--stream`:
+
+```bash
+npm run client -- --stream "Summarise every note."
+```
 
 ## Message shape
 
@@ -109,7 +168,9 @@ spec also defines `file` parts (binary attachments).
 ```
 
 Every transition stamps `status.timestamp`. Failures attach a status message
-with the error.
+with the error. Terminal states have no exits: the store rejects any transition
+out of `completed`, `failed` or `canceled`, so a late event cannot resurrect a
+finished task.
 
 ## Wire example
 

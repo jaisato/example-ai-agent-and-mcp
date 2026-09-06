@@ -6,6 +6,7 @@ import {
   DEFAULT_MAX_TOKENS,
   DEFAULT_REQUEST_TIMEOUT_MS,
   ExecutorAbortedError,
+  type ExecutorEvent,
   type ExecutorOptions,
 } from "./executor.js";
 import type { McpToolClient, McpToolDescriptor } from "./mcp-client.js";
@@ -102,6 +103,75 @@ function buildExecutor(
     anthropic: fakeAnthropic(create),
     ...opts,
   });
+}
+
+type MessageLike = { content?: { type: string; text?: string }[] };
+
+/**
+ * The stream events the SDK would have emitted for an assembled message: one
+ * `content_block_start`/`_stop` pair per text block, with the text split in two
+ * deltas so a test can tell "streamed in pieces" from "sent in one go".
+ */
+function eventsFor(message: MessageLike): unknown[] {
+  const events: unknown[] = [];
+  (message.content ?? []).forEach((block, index) => {
+    if (block.type !== "text") return;
+    const text = block.text ?? "";
+    events.push({ type: "content_block_start", index, content_block: { type: "text", text: "" } });
+    const cut = Math.ceil(text.length / 2);
+    for (const piece of [text.slice(0, cut), text.slice(cut)]) {
+      if (piece) {
+        events.push({
+          type: "content_block_delta",
+          index,
+          delta: { type: "text_delta", text: piece },
+        });
+      }
+    }
+    events.push({ type: "content_block_stop", index });
+  });
+  return events;
+}
+
+/**
+ * A client whose `messages.stream` replays the events of whatever `create`
+ * would have answered, then resolves `finalMessage()` with that same message -
+ * the SDK's contract, and what lets the loop behave identically on both paths.
+ */
+function fakeStreamingAnthropic(create: ReturnType<typeof vi.fn>, stream = vi.fn()): Anthropic {
+  const client = fakeAnthropic(create) as unknown as {
+    messages: { create: (p: unknown, o?: unknown) => unknown; stream: typeof stream };
+  };
+  client.messages.stream = stream.mockImplementation((params: unknown, options?: unknown) => {
+    const message = Promise.resolve(client.messages.create(params, options) as MessageLike);
+    let listener: ((event: unknown) => void) | undefined;
+    const stub = {
+      on(event: string, fn: (e: unknown) => void) {
+        if (event === "streamEvent") listener = fn;
+        return stub;
+      },
+      async finalMessage() {
+        const assembled = await message;
+        for (const event of eventsFor(assembled)) listener?.(event);
+        return assembled;
+      },
+    };
+    return stub;
+  });
+  return client as unknown as Anthropic;
+}
+
+function buildStreamingExecutor(
+  create: ReturnType<typeof vi.fn>,
+  mcp = fakeMcp(),
+  stream = vi.fn(),
+) {
+  const executor = new AgentExecutor(mcp, noopLogger, {
+    apiKey: "test",
+    model: "claude-test",
+    anthropic: fakeStreamingAnthropic(create, stream),
+  });
+  return { executor, stream };
 }
 
 describe("AgentExecutor.run", () => {
@@ -397,6 +467,114 @@ describe("AgentExecutor deadlines", () => {
   it("rethrows ordinary upstream failures unchanged", async () => {
     const create = vi.fn().mockRejectedValue(new Error("529 overloaded"));
     await expect(buildExecutor(create).run("q")).rejects.toThrow("529 overloaded");
+  });
+});
+
+describe("AgentExecutor.run streaming", () => {
+  it("uses the plain request path when nobody is observing", async () => {
+    const create = vi.fn().mockResolvedValue({
+      stop_reason: "end_turn",
+      content: [{ type: "text", text: "quiet" }],
+    });
+    const { executor, stream } = buildStreamingExecutor(create);
+
+    expect((await executor.run("q")).text).toBe("quiet");
+    expect(stream).not.toHaveBeenCalled();
+    expect(create).toHaveBeenCalledOnce();
+  });
+
+  it("forwards text deltas and returns the same answer as the plain path", async () => {
+    const create = vi.fn().mockResolvedValue({
+      stop_reason: "end_turn",
+      content: [{ type: "text", text: "Hello there" }],
+    });
+    const { executor, stream } = buildStreamingExecutor(create);
+    const events: ExecutorEvent[] = [];
+
+    const result = await executor.run("q", { onEvent: (e) => events.push(e) });
+
+    expect(result.text).toBe("Hello there");
+    expect(stream).toHaveBeenCalledOnce();
+    // The run deadline reaches the streaming call too.
+    expect((stream.mock.calls[0]?.[1] as { signal?: AbortSignal }).signal).toBeInstanceOf(
+      AbortSignal,
+    );
+    const deltas = events.filter((e) => e.type === "text").map((e) => e.delta);
+    expect(deltas.length).toBeGreaterThan(1);
+    expect(deltas.join("")).toBe("Hello there");
+  });
+
+  it("announces every turn and tool call in order", async () => {
+    const create = vi
+      .fn()
+      .mockResolvedValueOnce({
+        stop_reason: "tool_use",
+        content: [
+          { type: "text", text: "looking" },
+          { type: "tool_use", id: "t1", name: "kb_search", input: { query: "a2a" } },
+        ],
+      })
+      .mockResolvedValueOnce({
+        stop_reason: "end_turn",
+        content: [{ type: "text", text: "done" }],
+      });
+    const { executor } = buildStreamingExecutor(create);
+    const events: ExecutorEvent[] = [];
+
+    await executor.run("q", { onEvent: (e) => events.push(e) });
+
+    expect(events.map((e) => e.type)).toEqual([
+      "turn_start",
+      "text",
+      "text",
+      "tool_call",
+      "tool_result",
+      "turn_start",
+      "text",
+      "text",
+    ]);
+    expect(events).toContainEqual({ type: "tool_call", name: "kb_search" });
+    expect(events).toContainEqual({ type: "tool_result", name: "kb_search", isError: false });
+  });
+
+  it("reports a failing tool call as an error result without failing the run", async () => {
+    const create = vi
+      .fn()
+      .mockResolvedValueOnce({
+        stop_reason: "tool_use",
+        content: [{ type: "tool_use", id: "t1", name: "kb_search", input: {} }],
+      })
+      .mockResolvedValueOnce({
+        stop_reason: "end_turn",
+        content: [{ type: "text", text: "recovered" }],
+      });
+    const mcp = fakeMcp({ callTool: vi.fn().mockRejectedValue(new Error("boom")) });
+    const { executor } = buildStreamingExecutor(create, mcp);
+    const events: ExecutorEvent[] = [];
+
+    expect((await executor.run("q", { onEvent: (e) => events.push(e) })).text).toBe("recovered");
+    expect(events).toContainEqual({ type: "tool_result", name: "kb_search", isError: true });
+  });
+
+  it("mirrors the newline that joins two text blocks so deltas rebuild the answer", async () => {
+    const create = vi.fn().mockResolvedValue({
+      stop_reason: "end_turn",
+      content: [
+        { type: "text", text: "one" },
+        { type: "text", text: "two" },
+      ],
+    });
+    const { executor } = buildStreamingExecutor(create);
+    const deltas: string[] = [];
+
+    const result = await executor.run("q", {
+      onEvent: (e) => {
+        if (e.type === "text") deltas.push(e.delta);
+      },
+    });
+
+    expect(deltas.join("")).toBe(result.text);
+    expect(result.text).toBe("one\ntwo");
   });
 });
 

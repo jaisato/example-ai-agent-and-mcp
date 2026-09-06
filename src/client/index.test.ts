@@ -278,3 +278,194 @@ describe("runClient", () => {
     expect(err.join("\n")).toMatch(/valid http\(s\) url/);
   });
 });
+
+describe("runClient --stream", () => {
+  const AGENT = "http://localhost:4000";
+
+  /** Encodes JSON-RPC envelopes as the SSE body a `message/stream` call returns. */
+  function sseBody(...envelopes: unknown[]): string {
+    return envelopes.map((e) => `data: ${JSON.stringify(e)}\n\n`).join(": keep-alive\n\n");
+  }
+
+  function ok(result: unknown) {
+    return { jsonrpc: "2.0", id: "1", result };
+  }
+
+  function streamingFetch(body: string, status = 200) {
+    const calls: { url: string; init: RequestInit | undefined }[] = [];
+    const card = { name: "Agent", description: "", version: "1.0.0", url: AGENT } as AgentCard;
+    const fetchFn = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = input instanceof URL ? input.href : typeof input === "string" ? input : input.url;
+      calls.push({ url, init });
+      if (url.endsWith("/.well-known/agent.json")) {
+        return new Response(JSON.stringify(card), {
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response(body, { status, headers: { "content-type": "text/event-stream" } });
+    });
+    return { fetchFn: fetchFn as unknown as typeof fetch, calls };
+  }
+
+  function streamIo(fetchFn: typeof fetch) {
+    const out: string[] = [];
+    const err: string[] = [];
+    const chunks: string[] = [];
+    return {
+      deps: {
+        fetch: fetchFn,
+        stdout: (l: string) => out.push(l),
+        write: (c: string) => chunks.push(c),
+        stderr: (l: string) => err.push(l),
+        env: noEnv,
+      },
+      out,
+      err,
+      chunks,
+    };
+  }
+
+  const task = {
+    kind: "task",
+    id: "task-9",
+    contextId: "ctx-9",
+    status: { state: "submitted", timestamp: "2024-01-01T00:00:00.000Z" },
+    history: [],
+    artifacts: [],
+  };
+
+  function statusEvent(state: string, final: boolean, text?: string) {
+    return {
+      kind: "status-update",
+      taskId: task.id,
+      contextId: task.contextId,
+      status: {
+        state,
+        timestamp: "2024-01-01T00:00:00.000Z",
+        ...(text
+          ? { message: { messageId: "s", role: "agent", parts: [{ kind: "text", text }] } }
+          : {}),
+      },
+      final,
+    };
+  }
+
+  function chunkEvent(text: string, append: boolean) {
+    return {
+      kind: "artifact-update",
+      taskId: task.id,
+      contextId: task.contextId,
+      artifact: { artifactId: "a1", name: "answer", parts: [{ kind: "text", text }] },
+      append,
+      lastChunk: false,
+    };
+  }
+
+  it("asks for message/stream and prints the deltas as they arrive", async () => {
+    const { fetchFn, calls } = streamingFetch(
+      sseBody(
+        ok(task),
+        ok(statusEvent("working", false)),
+        ok(chunkEvent("Hel", false)),
+        ok(chunkEvent("lo", true)),
+        ok({
+          kind: "artifact-update",
+          taskId: task.id,
+          contextId: task.contextId,
+          artifact: { artifactId: "a1", parts: [{ kind: "text", text: "Hello" }] },
+          append: false,
+          lastChunk: true,
+        }),
+        ok(statusEvent("completed", true)),
+      ),
+    );
+    const { deps, out, err, chunks } = streamIo(fetchFn);
+
+    expect(await runClient(["--stream", "hi"], deps)).toBe(0);
+
+    const body = JSON.parse(calls[1]?.init?.body as string) as { method: string };
+    expect(body.method).toBe("message/stream");
+    expect((calls[1]?.init?.headers as Record<string, string>).accept).toBe("text/event-stream");
+    // The deltas are what the user sees; the identical final artifact is not
+    // printed a second time.
+    expect(chunks.join("")).toBe("Hello\n");
+    expect(out).toEqual([]);
+    expect(err.at(-1)).toMatch(/task task-9 state=completed/);
+  });
+
+  it("prints the complete artifact when it differs from what was streamed", async () => {
+    const { fetchFn } = streamingFetch(
+      sseBody(
+        ok(task),
+        ok(chunkEvent("thinking out loud", false)),
+        ok({
+          kind: "artifact-update",
+          taskId: task.id,
+          contextId: task.contextId,
+          artifact: {
+            artifactId: "a1",
+            parts: [
+              { kind: "text", text: "the real answer" },
+              { kind: "data", data: { truncated: true } },
+            ],
+          },
+          lastChunk: true,
+        }),
+        ok(statusEvent("completed", true)),
+      ),
+    );
+    const { deps, out, err } = streamIo(fetchFn);
+
+    expect(await runClient(["--stream", "hi"], deps)).toBe(0);
+    expect(out).toEqual(["the real answer"]);
+    expect(err.at(-1)).toMatch(/truncated/);
+  });
+
+  it("reports the terminal status when the stream carried no answer", async () => {
+    const { fetchFn } = streamingFetch(
+      sseBody(ok(task), ok(statusEvent("failed", true, "Agent error: it broke"))),
+    );
+    const { deps, out, err } = streamIo(fetchFn);
+
+    expect(await runClient(["--stream", "hi"], deps)).toBe(0);
+    expect(out).toEqual(["Agent error: it broke"]);
+    expect(err.at(-1)).toMatch(/state=failed/);
+  });
+
+  it("shows interim progress on stderr, leaving stdout to the answer", async () => {
+    const { fetchFn } = streamingFetch(
+      sseBody(
+        ok(task),
+        ok(statusEvent("working", false, "Calling tool kb_search")),
+        ok(chunkEvent("done", false)),
+        ok(statusEvent("completed", true)),
+      ),
+    );
+    const { deps, err, chunks } = streamIo(fetchFn);
+
+    expect(await runClient(["--stream", "hi"], deps)).toBe(0);
+    expect(err).toContain("[Calling tool kb_search]");
+    expect(chunks.join("")).toBe("done\n");
+  });
+
+  it("exits 1 on an error envelope or an unparseable event", async () => {
+    const errored = streamingFetch(
+      sseBody({ jsonrpc: "2.0", id: "1", error: { code: -32602, message: "Invalid params" } }),
+    );
+    const first = streamIo(errored.fetchFn);
+    expect(await runClient(["--stream", "hi"], first.deps)).toBe(1);
+    expect(first.err.join("\n")).toMatch(/agent error: Invalid params/);
+
+    const garbled = streamingFetch("data: not json\n\n");
+    const second = streamIo(garbled.fetchFn);
+    expect(await runClient(["--stream", "hi"], second.deps)).toBe(1);
+    expect(second.err.join("\n")).toMatch(/not JSON/);
+  });
+
+  it("exits 1 when the agent answers a stream request with an error status", async () => {
+    const { fetchFn } = streamingFetch("", 503);
+    const { deps, err } = streamIo(fetchFn);
+    expect(await runClient(["--stream", "hi"], deps)).toBe(1);
+    expect(err.join("\n")).toMatch(/HTTP 503/);
+  });
+});

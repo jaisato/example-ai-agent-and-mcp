@@ -3,26 +3,38 @@ import { randomUUID } from "node:crypto";
 import { argv } from "node:process";
 import { numberEnv } from "../shared/env.js";
 import { isDirectRun } from "../shared/main.js";
-import type { AgentCard, JsonRpcRequest, JsonRpcResponse, Message, Task } from "../shared/types.js";
+import { parseSseEvents } from "../shared/sse.js";
+import type {
+  AgentCard,
+  Artifact,
+  JsonRpcRequest,
+  JsonRpcResponse,
+  Message,
+  StreamResult,
+  Task,
+} from "../shared/types.js";
 
 /**
  * Minimal A2A client. Discovers an agent via its Agent Card and sends a
- * single text message via `message/send`. Useful for smoke-testing the agent
- * from the CLI:
+ * single text message via `message/send` - or `message/stream`, printing the
+ * answer as it is produced. Useful for smoke-testing the agent from the CLI:
  *
  *     npm run client -- "What is the A2A protocol?"
+ *     npm run client -- --stream "Summarise every note."
  *     npm run client -- --agent http://localhost:4000 "..."
  *
  * Exit codes: 0 answered, 1 the agent or the transport failed, 2 usage.
  */
 
-const USAGE = "usage: client [--agent <url>] [--token <token>] <message>";
+const USAGE = "usage: client [--agent <url>] [--token <token>] [--stream] <message>";
 
 export class UsageError extends Error {}
 
 export interface CliArgs {
   agent: string;
   token?: string;
+  /** Use `message/stream` and print the answer as it arrives. */
+  stream: boolean;
   text: string;
 }
 
@@ -30,6 +42,7 @@ export function parseArgs(argv: string[], env: NodeJS.ProcessEnv = process.env):
   let agent = env.A2A_AGENT_URL ?? "http://localhost:4000";
   // Reuse the same env var as the server so one token in .env serves both.
   let token = env.A2A_AUTH_TOKEN;
+  let stream = false;
   const rest: string[] = [];
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -41,17 +54,22 @@ export function parseArgs(argv: string[], env: NodeJS.ProcessEnv = process.env):
       if (a === "--agent") agent = value;
       else token = value;
       i++;
+    } else if (a === "--stream") {
+      stream = true;
     } else if (a !== undefined) {
       rest.push(a);
     }
   }
-  return { agent, token, text: rest.join(" ").trim() };
+  return { agent, token, stream, text: rest.join(" ").trim() };
 }
 
 /** Everything the CLI touches in the outside world, replaceable in tests. */
 export interface ClientIo {
   fetch: typeof fetch;
+  /** A whole line of normal output. */
   stdout: (line: string) => void;
+  /** A fragment of normal output, no newline added - streamed deltas. */
+  write: (chunk: string) => void;
   stderr: (line: string) => void;
   env: NodeJS.ProcessEnv;
 }
@@ -60,6 +78,7 @@ export interface ClientIo {
 export async function runClient(rawArgs: string[], io: Partial<ClientIo> = {}): Promise<number> {
   const fetchFn = io.fetch ?? fetch;
   const stdout = io.stdout ?? ((line: string) => console.log(line));
+  const write = io.write ?? ((chunk: string) => void process.stdout.write(chunk));
   const stderr = io.stderr ?? ((line: string) => console.error(line));
   const env = io.env ?? process.env;
 
@@ -111,9 +130,10 @@ export async function runClient(rawArgs: string[], io: Partial<ClientIo> = {}): 
     const rpc: JsonRpcRequest = {
       jsonrpc: "2.0",
       id: randomUUID(),
-      method: "message/send",
+      method: args.stream ? "message/stream" : "message/send",
       params: { message },
     };
+    if (args.stream) headers.accept = "text/event-stream";
     const response = await fetchFn(rpcUrl, {
       method: "POST",
       headers,
@@ -124,6 +144,9 @@ export async function runClient(rawArgs: string[], io: Partial<ClientIo> = {}): 
       stderr(`agent returned HTTP ${response.status}`);
       return 1;
     }
+
+    if (args.stream) return printStream(response, { stdout, write, stderr });
+
     const json = (await response.json()) as JsonRpcResponse<Task>;
     if ("error" in json) {
       stderr(`agent error: ${json.error.message}`);
@@ -139,6 +162,79 @@ export async function runClient(rawArgs: string[], io: Partial<ClientIo> = {}): 
     stderr(err instanceof Error ? err.message : String(err));
     return 1;
   }
+}
+
+/**
+ * Consumes a `message/stream` response. Text chunks are printed as they
+ * arrive; a chunk that starts the artifact over (`append: false` after text was
+ * already shown - a new model turn after a tool call) begins a new line. The
+ * complete artifact that closes the stream is the answer of record: it is
+ * printed again only if it differs from what was streamed.
+ */
+async function printStream(
+  response: Response,
+  io: Pick<ClientIo, "stdout" | "write" | "stderr">,
+): Promise<number> {
+  if (!response.body) {
+    io.stderr("agent returned an empty stream");
+    return 1;
+  }
+  let taskId: string | undefined;
+  let state: string | undefined;
+  let streamed = "";
+  let finalText: string | undefined;
+  let statusText: string | undefined;
+  let truncated = false;
+
+  for await (const payload of parseSseEvents(response.body)) {
+    let envelope: JsonRpcResponse<StreamResult>;
+    try {
+      envelope = JSON.parse(payload) as JsonRpcResponse<StreamResult>;
+    } catch {
+      io.stderr("agent sent an event that is not JSON");
+      return 1;
+    }
+    if ("error" in envelope) {
+      io.stderr(`agent error: ${envelope.error.message}`);
+      return 1;
+    }
+    const event = envelope.result;
+    if (event.kind === "task") {
+      taskId = event.id;
+      state = event.status.state;
+    } else if (event.kind === "status-update") {
+      taskId = event.taskId;
+      state = event.status.state;
+      const text = textOf(event.status.message);
+      if (event.final) statusText = text;
+      else if (text) io.stderr(`[${text}]`);
+    } else {
+      const text = artifactText(event.artifact);
+      if (event.lastChunk) {
+        finalText = text;
+        truncated = isTruncatedArtifact(event.artifact);
+      } else if (text) {
+        if (!event.append && streamed) io.write("\n");
+        if (!event.append) streamed = "";
+        io.write(text);
+        streamed += text;
+      }
+    }
+  }
+
+  if (streamed) io.write("\n");
+  if (finalText !== undefined) {
+    if (finalText.trim() !== streamed.trim()) io.stdout(finalText);
+  } else if (statusText) {
+    // No answer arrived: the task failed or was canceled, and the status says why.
+    io.stdout(statusText);
+  } else if (!streamed) {
+    io.stdout("(no answer)");
+  }
+  io.stderr(
+    `\n[task ${taskId ?? "?"} state=${state ?? "unknown"}${truncated ? " truncated" : ""}]`,
+  );
+  return 0;
 }
 
 async function fetchAgentCard(
@@ -170,11 +266,20 @@ function textOf(message: Message | undefined): string | undefined {
   return message?.parts.find((p): p is { kind: "text"; text: string } => p.kind === "text")?.text;
 }
 
+function artifactText(artifact: Artifact): string {
+  return artifact.parts
+    .filter((p): p is { kind: "text"; text: string } => p.kind === "text")
+    .map((p) => p.text)
+    .join("");
+}
+
 /** The server flags an answer cut short by the model's output limit in the artifact. */
 function isTruncated(task: Task): boolean {
-  return task.artifacts.some((a) =>
-    a.parts.some((p) => p.kind === "data" && p.data.truncated === true),
-  );
+  return task.artifacts.some(isTruncatedArtifact);
+}
+
+function isTruncatedArtifact(artifact: Artifact): boolean {
+  return artifact.parts.some((p) => p.kind === "data" && p.data.truncated === true);
 }
 
 export function sameOrigin(a: URL | string, b: URL | string): boolean {

@@ -40,6 +40,9 @@ npm run agent
 npm run client -- "What is the A2A protocol?"
 npm run client -- 'Save a note titled "Runbook" with body "Restart pod-foo".'
 npm run client -- "List the notes you have."
+
+# ...or watch the answer being written, token by token
+npm run client -- --stream "Summarise every note you have."
 ```
 
 End-to-end demo (boots, queries, tears down):
@@ -112,8 +115,10 @@ src/
 │   ├── executor.ts     # Claude tool-use loop, MCP tools as Anthropic tools
 │   ├── mcp-client.ts   # MCP SDK client wrapper (spawn, reconnect, listTools, callTool)
 │   ├── task-store.ts   # in-memory task lifecycle + state machine + retention
+│   ├── stream.ts       # SSE writer + A2A status/artifact event builders
+│   ├── runs.ts         # in-flight runs, one AbortController per task
 │   └── shutdown.ts     # idempotent, bounded graceful shutdown
-├── client/             # CLI A2A client (fetches Agent Card, calls message/send)
+├── client/             # CLI A2A client (Agent Card, message/send, --stream)
 │   └── index.ts
 └── **/*.test.ts        # vitest suites next to the code they cover
 docs/
@@ -134,7 +139,10 @@ scripts/
    to talk to it.
 2. **Conversation.** Clients send a JSON-RPC `message/send` request to the
    agent. The server creates a `Task` (`submitted` → `working`) and hands the
-   text to the executor.
+   text to the executor. `message/stream` does the same work but answers
+   `text/event-stream`, pushing the task, its status changes and the answer's
+   text deltas as they happen — see
+   [`docs/a2a-protocol.md`](docs/a2a-protocol.md#messagestream-sse).
 3. **Tool use.** The executor calls Claude with the user message **and** the
    list of MCP tools advertised by the MCP server. When Claude returns
    `stop_reason: "tool_use"` the executor invokes the tool through the MCP
@@ -170,10 +178,11 @@ validation — and the HTTP status policy are described in
 
 ## Production notes
 
-- **Streaming.** This example sets `capabilities.streaming = false`. To enable
-  it, implement `message/stream` (SSE) in `agent/server.ts` and set the
-  capability to `true`. Anthropic's SDK supports streaming responses; you forward
-  task status events as the loop progresses.
+- **Streaming.** `capabilities.streaming = true`: `message/stream` answers over
+  SSE, forwarding the model's text deltas as `artifact-update` events and each
+  lifecycle change as a `status-update`, with keep-alive comments every 15 s and
+  the run aborted when the client hangs up. Only `tasks/resubscribe` (rejoining
+  a stream after a dropped connection) and push notifications are left out.
 - **Persistence.** `TaskStore` and the MCP `KnowledgeBase` are in-memory /
   JSON-on-disk. Replace them with Postgres / Redis for anything real. The
   knowledge base validates its file on load (Zod) and serializes writes, so a

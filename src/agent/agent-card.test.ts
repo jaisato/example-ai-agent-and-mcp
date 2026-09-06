@@ -10,7 +10,8 @@ describe("buildAgentCard", () => {
     expect(card.preferredTransport).toBe("JSONRPC");
     expect(card.defaultInputModes).toEqual(["text"]);
     expect(card.defaultOutputModes).toEqual(["text"]);
-    expect(card.capabilities).toEqual({ streaming: false, pushNotifications: false });
+    // message/stream is implemented; push notifications are not.
+    expect(card.capabilities).toEqual({ streaming: true, pushNotifications: false });
   });
 
   it("names its provider and points at documentation", () => {

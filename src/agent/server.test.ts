@@ -1,11 +1,23 @@
-import { describe, it, expect, vi } from "vitest";
+import { afterEach, describe, it, expect, vi } from "vitest";
+import { createServer, type Server } from "node:http";
 import request from "supertest";
-import { buildServer, type ReadinessProbe, type SecurityOptions } from "./server.js";
+import {
+  buildServer,
+  type ReadinessProbe,
+  type SecurityOptions,
+  type StreamingOptions,
+} from "./server.js";
 import { TaskStore } from "./task-store.js";
 import { buildAgentCard } from "./agent-card.js";
-import { ExecutorAbortedError, type AgentExecutor, type ExecutorResult } from "./executor.js";
+import {
+  ExecutorAbortedError,
+  type AgentExecutor,
+  type ExecutorResult,
+  type ExecutorRunOptions,
+} from "./executor.js";
 import type { Logger } from "../shared/logger.js";
-import type { Message } from "../shared/types.js";
+import { parseSseEvents } from "../shared/sse.js";
+import type { Artifact, JsonRpcResponse, Message, StreamResult } from "../shared/types.js";
 
 const noopLogger = {
   debug: vi.fn(),
@@ -14,17 +26,20 @@ const noopLogger = {
   error: vi.fn(),
 } as unknown as Logger;
 
+type RunFn = (text: string, opts: ExecutorRunOptions) => Promise<ExecutorResult>;
+
 function makeApp(
   opts: {
-    run?: () => Promise<ExecutorResult>;
+    run?: RunFn;
     security?: SecurityOptions;
+    streaming?: StreamingOptions;
     tasks?: TaskStore;
     readiness?: ReadinessProbe;
   } = {},
 ) {
   const executor = {
-    run: vi.fn(opts.run ?? (async () => answer("answer"))),
-  } as unknown as AgentExecutor;
+    run: vi.fn<RunFn>(opts.run ?? (async () => answer("answer"))),
+  } as unknown as AgentExecutor & { run: ReturnType<typeof vi.fn<RunFn>> };
   const tasks = opts.tasks ?? new TaskStore();
   const app = buildServer({
     card: buildAgentCard("http://localhost:4000"),
@@ -32,6 +47,7 @@ function makeApp(
     tasks,
     logger: noopLogger,
     security: opts.security,
+    streaming: opts.streaming,
     readiness: opts.readiness,
   });
   return { app, executor, tasks };
@@ -52,6 +68,78 @@ function sendMessage(text = "hello", role = "user") {
 
 function userMessage(text = "x"): Message {
   return { messageId: "other", role: "user", parts: [{ kind: "text", text }] };
+}
+
+function streamMessage(text = "hello", id: string | number = "s1") {
+  return {
+    jsonrpc: "2.0",
+    id,
+    method: "message/stream",
+    params: { message: { messageId: "m1", role: "user", parts: [{ kind: "text", text }] } },
+  };
+}
+
+/**
+ * SSE needs a real socket: supertest buffers a response, and half of what
+ * matters here (ordering, a client hanging up mid-stream) only exists on the
+ * wire. Every server started this way is closed in `afterEach`.
+ */
+const servers: Server[] = [];
+
+afterEach(async () => {
+  for (const server of servers.splice(0)) {
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+async function listen(app: ReturnType<typeof makeApp>["app"]): Promise<string> {
+  const server = createServer(app);
+  servers.push(server);
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+  if (typeof address !== "object" || address === null) throw new Error("no address");
+  return `http://127.0.0.1:${address.port}/`;
+}
+
+function post(url: string, body: unknown, signal?: AbortSignal): Promise<Response> {
+  return fetch(url, {
+    method: "POST",
+    headers: { "content-type": "application/json", accept: "text/event-stream" },
+    body: JSON.stringify(body),
+    signal,
+  });
+}
+
+type StreamEnvelope = JsonRpcResponse<StreamResult>;
+
+/** Every envelope of a stream that runs to completion. */
+async function collectStream(url: string, body: unknown): Promise<StreamEnvelope[]> {
+  const res = await post(url, body);
+  expect(res.status).toBe(200);
+  expect(res.headers.get("content-type")).toMatch(/^text\/event-stream/);
+  if (!res.body) throw new Error("no response body");
+  const events: StreamEnvelope[] = [];
+  for await (const payload of parseSseEvents(res.body)) {
+    events.push(JSON.parse(payload) as StreamEnvelope);
+  }
+  return events;
+}
+
+/** The `result` of each envelope; fails the test if the agent sent an error. */
+function results(events: StreamEnvelope[]): StreamResult[] {
+  return events.map((e) => {
+    if ("error" in e) throw new Error(`unexpected stream error: ${e.error.message}`);
+    return e.result;
+  });
+}
+
+async function* fromReader(reader: ReadableStreamDefaultReader<Uint8Array>) {
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) return;
+    if (value) yield value;
+  }
 }
 
 describe("discovery + health", () => {
@@ -305,6 +393,160 @@ describe("JSON-RPC 2.0 envelope", () => {
     expect(res.body.error.code).toBe(-32600);
     expect(res.body.error.message).toMatch(/batch exceeds 2/);
     expect(executor.run).not.toHaveBeenCalled();
+  });
+});
+
+describe("message/stream (SSE)", () => {
+  /** A run that reports a tool call and then streams its answer in two deltas. */
+  const chatty: RunFn = async (_text, opts) => {
+    opts.onEvent?.({ type: "turn_start", turn: 0 });
+    opts.onEvent?.({ type: "tool_call", name: "kb_search" });
+    opts.onEvent?.({ type: "tool_result", name: "kb_search", isError: false });
+    opts.onEvent?.({ type: "turn_start", turn: 1 });
+    opts.onEvent?.({ type: "text", delta: "Hel" });
+    opts.onEvent?.({ type: "text", delta: "lo" });
+    return answer("Hello");
+  };
+
+  it("streams the task, its status changes, the deltas and the final artifact", async () => {
+    const { app, executor } = makeApp({ run: chatty });
+    const events = results(await collectStream(await listen(app), streamMessage()));
+
+    expect(events.map((e) => e.kind)).toEqual([
+      "task",
+      "status-update", // working
+      "status-update", // calling kb_search
+      "artifact-update", // "Hel"
+      "artifact-update", // "lo"
+      "artifact-update", // the complete answer
+      "status-update", // completed, final
+    ]);
+
+    const first = events[0];
+    if (first?.kind !== "task") throw new Error("the first event is the task");
+    expect(first.status.state).toBe("submitted");
+
+    const states = events
+      .filter((e) => e.kind === "status-update")
+      .map((e) => (e as { status: { state: string } }).status.state);
+    expect(states).toEqual(["working", "working", "completed"]);
+
+    // Deltas concatenate to the answer, and the last artifact carries it whole.
+    const artifacts = events.filter((e) => e.kind === "artifact-update");
+    const chunks = artifacts.filter((a) => !("lastChunk" in a && a.lastChunk));
+    expect(chunks.map((a) => (a as { artifact: Artifact }).artifact.parts[0])).toEqual([
+      { kind: "text", text: "Hel" },
+      { kind: "text", text: "lo" },
+    ]);
+    expect(chunks.map((a) => (a as { append?: boolean }).append)).toEqual([false, true]);
+
+    const last = artifacts.at(-1) as { artifact: Artifact; lastChunk?: boolean };
+    expect(last.lastChunk).toBe(true);
+    expect(last.artifact.parts[0]).toEqual({ kind: "text", text: "Hello" });
+
+    // `final: true` marks the terminal event, and only it.
+    const finals = events.map((e) => ("final" in e ? e.final : undefined));
+    expect(finals).toEqual([undefined, false, false, undefined, undefined, undefined, true]);
+
+    // The observer is what turns the executor's streaming path on.
+    expect(executor.run.mock.calls[0]?.[1]?.onEvent).toBeTypeOf("function");
+  });
+
+  it("carries the request id on every event and echoes the tool name", async () => {
+    const { app } = makeApp({ run: chatty });
+    const events = await collectStream(await listen(app), streamMessage("hi", 77));
+    expect(events.every((e) => e.id === 77)).toBe(true);
+
+    const toolUpdate = results(events).find(
+      (e) => e.kind === "status-update" && e.metadata?.tool === "kb_search",
+    );
+    expect(toolUpdate).toBeDefined();
+    const message = (toolUpdate as { status: { message?: Message } }).status.message;
+    expect(message?.parts[0]).toEqual({ kind: "text", text: "Calling tool kb_search" });
+  });
+
+  it("keeps the task retrievable through tasks/get after the stream closes", async () => {
+    const { app } = makeApp({ run: chatty });
+    const url = await listen(app);
+    const events = results(await collectStream(url, streamMessage()));
+    const task = events[0];
+    if (task?.kind !== "task") throw new Error("the first event is the task");
+
+    const res = await request(app)
+      .post("/")
+      .send({ jsonrpc: "2.0", id: "g", method: "tasks/get", params: { id: task.id } });
+    expect(res.body.result.status.state).toBe("completed");
+    expect(res.body.result.artifacts[0].parts[0].text).toBe("Hello");
+  });
+
+  it("ends the stream with a failed status and no artifact when the run throws", async () => {
+    const { app } = makeApp({
+      run: async () => {
+        throw new Error("SECRET upstream detail");
+      },
+    });
+    const events = results(await collectStream(await listen(app), streamMessage()));
+
+    expect(events.some((e) => e.kind === "artifact-update")).toBe(false);
+    const last = events.at(-1);
+    if (last?.kind !== "status-update") throw new Error("the last event is a status update");
+    expect(last.final).toBe(true);
+    expect(last.status.state).toBe("failed");
+    expect(JSON.stringify(events)).not.toContain("SECRET");
+  });
+
+  it("answers invalid params as one JSON envelope, not as a stream", async () => {
+    const { app } = makeApp();
+    const res = await request(app).post("/").send(streamMessage(""));
+    expect(res.status).toBe(200);
+    expect(res.headers["content-type"]).toMatch(/application\/json/);
+    expect(res.body.error.code).toBe(-32602);
+    expect(res.body.id).toBe("s1");
+  });
+
+  it("refuses to stream inside a batch or as a notification", async () => {
+    const { app, executor } = makeApp();
+    const batched = await request(app).post("/").send([streamMessage()]);
+    expect(batched.body[0].error.code).toBe(-32600);
+    expect(batched.body[0].error.message).toMatch(/must be a single request/);
+
+    const { id: _id, ...notification } = streamMessage();
+    const asNotification = await request(app).post("/").send(notification);
+    expect(asNotification.status).toBe(204);
+    expect(executor.run).not.toHaveBeenCalled();
+  });
+
+  it("aborts the run and cancels the task when the client hangs up", async () => {
+    let signal: AbortSignal | undefined;
+    const { app, tasks } = makeApp({
+      run: (_text, opts) =>
+        new Promise((_resolve, reject) => {
+          signal = opts.signal;
+          opts.signal?.addEventListener(
+            "abort",
+            () => reject(new ExecutorAbortedError("canceled", "executor run was canceled")),
+            { once: true },
+          );
+        }),
+    });
+    const url = await listen(app);
+
+    const controller = new AbortController();
+    const res = await post(url, streamMessage(), controller.signal);
+    if (!res.body) throw new Error("no response body");
+    const reader = res.body.getReader();
+    const events = parseSseEvents(fromReader(reader));
+    const first = await events.next();
+    if (first.done) throw new Error("stream ended before the task event");
+    const envelope = JSON.parse(first.value) as StreamEnvelope;
+    if ("error" in envelope) throw new Error(envelope.error.message);
+    const task = envelope.result;
+    if (task.kind !== "task") throw new Error("the first event is the task");
+
+    controller.abort();
+
+    await vi.waitFor(() => expect(signal?.aborted).toBe(true));
+    await vi.waitFor(() => expect(tasks.get(task.id)?.status.state).toBe("canceled"));
   });
 });
 

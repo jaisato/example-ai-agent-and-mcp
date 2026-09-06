@@ -96,10 +96,10 @@ Keeping them separate means:
 
 ## Transport choices
 
-| Boundary             | Transport implemented   | Other options                                            |
-| -------------------- | ----------------------- | -------------------------------------------------------- |
-| Client ↔ Agent (A2A) | HTTP/JSON-RPC, blocking | SSE for `message/stream`, websockets, push notifications |
-| Agent ↔ MCP server   | stdio (child process)   | SSE, Streamable HTTP — required for remote MCP servers   |
+| Boundary             | Transport implemented                   | Other options                                                        |
+| -------------------- | --------------------------------------- | -------------------------------------------------------------------- |
+| Client ↔ Agent (A2A) | HTTP/JSON-RPC; SSE for `message/stream` | Websockets, push notifications (`tasks/resubscribe` not implemented) |
+| Agent ↔ MCP server   | stdio (child process)                   | SSE, Streamable HTTP — required for remote MCP servers               |
 
 stdio was chosen for simplicity: the MCP server runs in the same repo and is
 spawned with `node --import tsx src/mcp-server/index.ts`, avoiding the need
@@ -131,6 +131,10 @@ for a second deployment.
   backoff. The child's stderr is logged line by line at `warn`.
 - **LLM error.** Bubbles up; `server.ts` transitions the task to `failed`
   with a generic status message; the real error is logged, never echoed.
+- **Client hangs up mid-stream.** The response's `close` event aborts that
+  task's run through the `RunRegistry`, which propagates to the model and MCP
+  calls; the executor raises `ExecutorAbortedError("canceled")` and the task
+  ends `canceled` rather than finishing an answer with no reader.
 - **Task evicted mid-flight.** Retention never evicts an unfinished task while
   its grace period lasts (and never at all with `A2A_ACTIVE_TASK_GRACE_MS=0`).
   Should it happen, the caller still receives the outcome; only `tasks/get` no
@@ -143,6 +147,9 @@ for a second deployment.
 - The MCP server can be deployed remotely (Streamable HTTP transport) and
   shared across replicas. The current stdio model assumes one MCP child per
   agent process — fine for self-contained skills, less so for shared tools.
-- Long-running tasks should use `message/stream` so callers don't have to
-  hold an HTTP connection open. The Task object is the same; only the
-  delivery channel changes.
+- Long-running tasks should use `message/stream`: the caller sees progress
+  instead of waiting on a silent socket, and hanging up cancels the run instead
+  of leaving it billing tokens for an answer nobody will read. The Task object
+  is the same; only the delivery channel changes. Rejoining a stream after a
+  dropped connection (`tasks/resubscribe`) still needs the task store to be
+  shared across replicas.

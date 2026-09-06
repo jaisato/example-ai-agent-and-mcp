@@ -23,7 +23,8 @@ export function buildAgentCard(publicUrl: string, opts: AgentCardOptions = {}): 
     provider: { organization: "example-ai-agent-a2a-mcp", url: REPO_URL },
     documentationUrl: `${REPO_URL}#readme`,
     capabilities: {
-      streaming: false,
+      // `message/stream` answers over SSE with status and artifact updates.
+      streaming: true,
       pushNotifications: false,
     },
     defaultInputModes: ["text"],
