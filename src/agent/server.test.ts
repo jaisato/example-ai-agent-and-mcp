@@ -8,7 +8,7 @@ import {
   type SecurityOptions,
   type StreamingOptions,
 } from "./server.js";
-import { TaskStore } from "./task-store.js";
+import { InMemoryTaskStore, type TaskStore } from "./task-store.js";
 import { buildAgentCard } from "./agent-card.js";
 import {
   ExecutorAbortedError,
@@ -42,7 +42,7 @@ function makeApp(
   const executor = {
     run: vi.fn<RunFn>(opts.run ?? (async () => answer("answer"))),
   } as unknown as AgentExecutor & { run: ReturnType<typeof vi.fn<RunFn>> };
-  const tasks = opts.tasks ?? new TaskStore();
+  const tasks = opts.tasks ?? new InMemoryTaskStore();
   const app = buildServer({
     card: buildAgentCard("http://localhost:4000"),
     executor,
@@ -563,7 +563,7 @@ describe("tasks/cancel", () => {
    * task id when it answers, which is exactly what a cancel has to beat.
    */
   function recordingStore() {
-    const tasks = new TaskStore();
+    const tasks = new InMemoryTaskStore();
     const created: Task[] = [];
     const create = tasks.create.bind(tasks);
     vi.spyOn(tasks, "create").mockImplementation((opts) => {
@@ -686,7 +686,7 @@ describe("tasks/cancel", () => {
   it("cancels a task nothing is running for", async () => {
     // A replica that holds the task but not the run must still record the
     // decision rather than reporting that there was nothing to cancel.
-    const tasks = new TaskStore();
+    const tasks = new InMemoryTaskStore();
     const { app } = makeApp({ tasks });
     const task = tasks.create({ userMessage: userMessage() });
 
@@ -914,7 +914,7 @@ describe("error sanitizing", () => {
   });
 
   it("answers -32603 without details when the store itself fails", async () => {
-    const tasks = new TaskStore();
+    const tasks = new InMemoryTaskStore();
     vi.spyOn(tasks, "create").mockImplementation(() => {
       throw new Error("disk on fire at /var/secret");
     });
@@ -933,7 +933,7 @@ describe("tasks evicted while in flight", () => {
   // the caller got -32603 instead of the outcome that had already been
   // computed.
   function evictingStore(clock: () => number) {
-    return new TaskStore({ maxTasks: 1, ttlMs: 0, activeGraceMs: 1_000, clock });
+    return new InMemoryTaskStore({ maxTasks: 1, ttlMs: 0, activeGraceMs: 1_000, clock });
   }
 
   it("still reports the failure when the store dropped the task", async () => {

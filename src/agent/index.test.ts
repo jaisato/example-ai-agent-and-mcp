@@ -3,7 +3,18 @@ import { EventEmitter } from "node:events";
 import { createServer, type Server } from "node:http";
 import type { Express } from "express";
 import request from "supertest";
-import { ConfigError, securityFromEnv, startAgent, type RunningAgent } from "./index.js";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  ConfigError,
+  createTaskStore,
+  DEFAULT_TASK_STORE_PATH,
+  securityFromEnv,
+  startAgent,
+  type RunningAgent,
+} from "./index.js";
+import { InMemoryTaskStore } from "./task-store.js";
 import type { McpToolClient } from "./mcp-client.js";
 import type { Logger } from "../shared/logger.js";
 
@@ -177,5 +188,75 @@ describe("securityFromEnv", () => {
   it("treats a zero or garbage rate limit as disabled", () => {
     expect(securityFromEnv({ A2A_RATE_LIMIT: "0" }).rateLimit).toBeUndefined();
     expect(securityFromEnv({ A2A_RATE_LIMIT: "lots" }).rateLimit).toBeUndefined();
+  });
+});
+
+describe("createTaskStore", () => {
+  const dirs: string[] = [];
+  const stores: { close(): void }[] = [];
+
+  afterEach(() => {
+    for (const store of stores.splice(0)) store.close();
+    for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+  });
+
+  function tempPath() {
+    const dir = mkdtempSync(join(tmpdir(), "a2a-store-"));
+    dirs.push(dir);
+    return join(dir, "tasks.sqlite");
+  }
+
+  async function open(env: NodeJS.ProcessEnv) {
+    const store = await createTaskStore(env);
+    stores.push(store);
+    return store;
+  }
+
+  it("keeps tasks in memory by default", async () => {
+    expect(await open({})).toBeInstanceOf(InMemoryTaskStore);
+    expect(await open({ A2A_TASK_STORE: "" })).toBeInstanceOf(InMemoryTaskStore);
+    expect(await open({ A2A_TASK_STORE: " MEMORY " })).toBeInstanceOf(InMemoryTaskStore);
+  });
+
+  it("opens the SQLite backend at the configured path", async () => {
+    const path = tempPath();
+    const store = await open({ A2A_TASK_STORE: "sqlite", A2A_TASK_STORE_PATH: path });
+
+    expect(store).not.toBeInstanceOf(InMemoryTaskStore);
+    const task = store.create({
+      userMessage: { messageId: "m", role: "user", parts: [{ kind: "text", text: "hi" }] },
+    });
+    expect(store.get(task.id)?.id).toBe(task.id);
+    expect(existsSync(path)).toBe(true);
+  });
+
+  it("passes the retention settings through to whichever backend is chosen", async () => {
+    const store = await open({
+      A2A_TASK_STORE: "sqlite",
+      A2A_TASK_STORE_PATH: tempPath(),
+      A2A_MAX_TASKS: "1",
+      A2A_TASK_TTL_MS: "0",
+    });
+    const message = { messageId: "m", role: "user" as const, parts: [] };
+    const first = store.create({ userMessage: message });
+    store.setStatus(first.id, "completed");
+    const second = store.create({ userMessage: message });
+    store.setStatus(second.id, "completed");
+
+    expect(store.size).toBe(1);
+    expect(store.get(first.id)).toBeUndefined();
+  });
+
+  it("rejects a backend name it does not know", async () => {
+    await expect(createTaskStore({ A2A_TASK_STORE: "postgres" })).rejects.toBeInstanceOf(
+      ConfigError,
+    );
+    await expect(createTaskStore({ A2A_TASK_STORE: "postgres" })).rejects.toThrow(
+      /"memory" or "sqlite"/,
+    );
+  });
+
+  it("has a default path so sqlite needs only the one variable", () => {
+    expect(DEFAULT_TASK_STORE_PATH).toMatch(/\.sqlite$/);
   });
 });

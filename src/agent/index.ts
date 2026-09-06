@@ -26,7 +26,7 @@ import {
 import { DEFAULT_CONTEXT_MAX_CHARS, DEFAULT_CONTEXT_MAX_MESSAGES } from "./history.js";
 import { createShutdown, type Shutdown } from "./shutdown.js";
 import { DEFAULT_KEEP_ALIVE_MS } from "./stream.js";
-import { TaskStore } from "./task-store.js";
+import { InMemoryTaskStore, type TaskStore, type TaskStoreOptions } from "./task-store.js";
 
 /** How long a shutdown may take before the process gives up waiting and exits 1. */
 export const DEFAULT_SHUTDOWN_TIMEOUT_MS = 10_000;
@@ -86,14 +86,7 @@ export async function startAgent(deps: AgentDeps = {}): Promise<RunningAgent> {
       maxRetries: numberEnv(env.ANTHROPIC_MAX_RETRIES, DEFAULT_MAX_RETRIES, 0),
       runTimeoutMs: numberEnv(env.A2A_EXECUTOR_TIMEOUT_MS, DEFAULT_RUN_TIMEOUT_MS, 0),
     });
-    // Retention is bounded so a long-running agent does not accumulate every
-    // task it has ever served. `0` on either knob disables that half of the
-    // policy; `0` on the grace period means an unfinished task is never evicted.
-    const tasks = new TaskStore({
-      maxTasks: numberEnv(env.A2A_MAX_TASKS, 1000, 0),
-      ttlMs: numberEnv(env.A2A_TASK_TTL_MS, 60 * 60 * 1000, 0),
-      activeGraceMs: numberEnv(env.A2A_ACTIVE_TASK_GRACE_MS, 60 * 60 * 1000, 0),
-    });
+    const tasks = await createTaskStore(env);
     const security = securityFromEnv(env);
     const card = buildAgentCard(publicUrl, { authRequired: Boolean(security.authToken) });
 
@@ -130,6 +123,7 @@ export async function startAgent(deps: AgentDeps = {}): Promise<RunningAgent> {
     const shutdown = createShutdown({
       server,
       mcp,
+      tasks,
       logger,
       timeoutMs: numberEnv(env.A2A_SHUTDOWN_TIMEOUT_MS, DEFAULT_SHUTDOWN_TIMEOUT_MS),
       exit,
@@ -146,6 +140,51 @@ export async function startAgent(deps: AgentDeps = {}): Promise<RunningAgent> {
     await mcp.stop().catch(() => undefined);
     throw err;
   }
+}
+
+/** Where the SQLite backend keeps its file when A2A_TASK_STORE_PATH is unset. */
+export const DEFAULT_TASK_STORE_PATH = "./data/tasks.sqlite";
+
+/**
+ * Opens the task store the environment asks for.
+ *
+ * Memory is the default: it needs no configuration and is right for a single
+ * replica that can afford to lose tasks on restart, which is what an example
+ * usually is. `A2A_TASK_STORE=sqlite` keeps them in a file instead, so a task
+ * started before a deploy is still readable after it.
+ *
+ * Retention is bounded either way, so a long-running agent does not accumulate
+ * every task it has ever served. `0` on either knob disables that half of the
+ * policy; `0` on the grace period means an unfinished task is never evicted.
+ */
+export async function createTaskStore(env: NodeJS.ProcessEnv): Promise<TaskStore> {
+  const options: TaskStoreOptions = {
+    maxTasks: numberEnv(env.A2A_MAX_TASKS, 1000, 0),
+    ttlMs: numberEnv(env.A2A_TASK_TTL_MS, 60 * 60 * 1000, 0),
+    activeGraceMs: numberEnv(env.A2A_ACTIVE_TASK_GRACE_MS, 60 * 60 * 1000, 0),
+  };
+  const kind = (env.A2A_TASK_STORE ?? "").trim().toLowerCase();
+  if (kind === "" || kind === "memory") return new InMemoryTaskStore(options);
+  if (kind !== "sqlite") {
+    throw new ConfigError(`A2A_TASK_STORE must be "memory" or "sqlite", not "${kind}"`);
+  }
+
+  // Imported only when it is asked for. better-sqlite3 is a native module, and
+  // an install that could not provide a binary for this platform must not stop
+  // the default store - which needs nothing of it - from booting.
+  const { SqliteTaskStore } = await import("./sqlite-task-store.js").catch((err: unknown) => {
+    throw new ConfigError(
+      `A2A_TASK_STORE=sqlite needs better-sqlite3, which failed to load: ${describe(err)}`,
+    );
+  });
+  return new SqliteTaskStore({
+    ...options,
+    path: env.A2A_TASK_STORE_PATH?.trim() || DEFAULT_TASK_STORE_PATH,
+  });
+}
+
+function describe(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
 }
 
 /**

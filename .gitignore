@@ -7,5 +7,8 @@ coverage/
 .DS_Store
 .tsbuildinfo
 
-# Local data persisted by the example MCP server
+# Local data persisted by the example MCP server and the SQLite task store
 data/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm

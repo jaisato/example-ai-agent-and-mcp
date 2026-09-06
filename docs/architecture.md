@@ -144,10 +144,32 @@ for a second deployment.
   Should it happen, the caller still receives the outcome; only `tasks/get` no
   longer finds the task.
 
+## Task storage
+
+`TaskStore` is an interface, and the request handlers only ever see that:
+
+| Implementation      | Selected by             | Survives a restart | Shared between replicas |
+| ------------------- | ----------------------- | ------------------ | ----------------------- |
+| `InMemoryTaskStore` | default (`memory`)      | no                 | no                      |
+| `SqliteTaskStore`   | `A2A_TASK_STORE=sqlite` | yes                | no (one file, one host) |
+
+The SQLite backend keeps the whole `Task` as JSON in one column and normalises
+only what it queries or orders by - id, `context_id`, `state`, an autoincrement
+`seq`. `seq`, not the millisecond `created_at`, is what "oldest first" means:
+two tasks created in the same tick would otherwise be ordered by a random UUID
+and the two backends would disagree. The file opens in WAL mode with
+`synchronous = NORMAL`, and migrates itself on open against `PRAGMA
+user_version`, so there is no separate migration step to forget.
+
+Retention - TTL, size cap, and the exemption for tasks still being worked on -
+is expressed once, as pure predicates both stores call, and the whole store
+suite runs against both backends through a shared factory.
+
 ## Scaling
 
 - Stateless HTTP layer → put it behind a load balancer; the only state is
-  `TaskStore`. Move that to Redis to allow multiple agent replicas.
+  `TaskStore`. A Redis or Postgres implementation of that interface is what
+  allows multiple agent replicas; SQLite is per host.
 - The MCP server can be deployed remotely (Streamable HTTP transport) and
   shared across replicas. The current stdio model assumes one MCP child per
   agent process — fine for self-contained skills, less so for shared tools.

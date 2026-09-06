@@ -44,6 +44,35 @@ export function canTransition(from: TaskState, to: TaskState): boolean {
   return TRANSITIONS[from].includes(to);
 }
 
+/** Whether a task in this state is still being processed by a request. */
+export function isActiveState(state: TaskState): boolean {
+  return ACTIVE_STATES.has(state);
+}
+
+/**
+ * Retention policy, as two pure predicates.
+ *
+ * They live here rather than inside a store so that every implementation -
+ * in-memory today, SQLite next to it - answers "may I drop this task?" the same
+ * way. The alternative is two copies of a rule whose whole point is that a task
+ * being worked on right now must survive it.
+ */
+export function isExpiredAt(createdAt: number, now: number, ttlMs: number): boolean {
+  if (ttlMs <= 0) return false;
+  return now - createdAt > ttlMs;
+}
+
+export function isProtectedAt(
+  state: TaskState,
+  createdAt: number,
+  now: number,
+  activeGraceMs: number,
+): boolean {
+  if (!isActiveState(state)) return false;
+  if (activeGraceMs <= 0) return true;
+  return now - createdAt <= activeGraceMs;
+}
+
 /** Thrown by `setStatus` for a transition the lifecycle does not allow. */
 export class InvalidTaskTransition extends Error {
   constructor(
@@ -112,8 +141,42 @@ export interface TaskStoreOptions {
 }
 
 /**
- * In-memory task store. Real deployments would back this with Redis or a
- * database so that long-running tasks survive restarts and can be resumed.
+ * What the A2A layer needs of a task store, and all it may assume.
+ *
+ * The server talks to this rather than to a class, so the same request handlers
+ * drive the in-memory store, the SQLite one, or anything else added later
+ * (Redis, Postgres). Two rules every implementation owes the caller:
+ *
+ *   - the lifecycle is the one `canTransition` describes, so an illegal move
+ *     raises InvalidTaskTransition and an id nothing holds raises UnknownTask;
+ *   - retention never drops a task that is still being worked on, within the
+ *     bounds of `isProtectedAt`.
+ *
+ * A returned `Task` is a value, not a live handle: read it, do not keep it and
+ * expect later writes to show up in it. The in-memory store happens to hand
+ * back its own object, a persistent one hands back a fresh copy, and code that
+ * relied on the difference would work on one and not the other.
+ */
+export interface TaskStore {
+  create(opts: { contextId?: string; userMessage: Message }): Task;
+  get(id: string): Task | undefined;
+  /** Every task of one conversation, oldest first, expired ones dropped. */
+  listByContext(contextId: string): Task[];
+  setStatus(id: string, state: TaskState, statusMessage?: Message): Task;
+  /** Moves a task to `canceled`; only `submitted` and `working` allow it. */
+  cancel(id: string, statusMessage?: Message): Task;
+  appendMessage(id: string, message: Message): Task;
+  setArtifacts(id: string, artifacts: Artifact[]): Task;
+  /** Tasks currently retained. Exposed for tests and metrics. */
+  readonly size: number;
+  /** Releases whatever the store holds open. A no-op for the in-memory one. */
+  close(): void;
+}
+
+/**
+ * In-memory task store: the default, and the right one for a single replica
+ * that can afford to lose tasks on restart. `SqliteTaskStore` is the
+ * alternative when they must survive one (A2A_TASK_STORE=sqlite).
  *
  * Retention is bounded. The map previously only ever grew: every `message/send`
  * inserted a task and nothing removed it, so an agent left running accumulated
@@ -129,7 +192,7 @@ export interface TaskStoreOptions {
  * state cannot pin memory for ever — see ACTIVE_STATES and
  * DEFAULT_ACTIVE_GRACE_MS.
  */
-export class TaskStore {
+export class InMemoryTaskStore implements TaskStore {
   private readonly tasks = new Map<string, Task>();
   /** Insertion time per task id, used for TTL expiry. */
   private readonly createdAt = new Map<string, number>();
@@ -200,7 +263,7 @@ export class TaskStore {
     // stayed overshot until the next `create()` — and if traffic stopped, for
     // good, leaving the map as large as peak concurrency with nothing to
     // reclaim it.
-    if (!ACTIVE_STATES.has(state)) {
+    if (!isActiveState(state)) {
       this.enforceSizeCap();
     }
 
@@ -213,7 +276,7 @@ export class TaskStore {
    * A2A groups turns by `contextId`: each message creates its own task, and the
    * conversation is the tasks that share the id. This is what lets a later
    * message see the earlier ones (see `history.ts`). A linear scan is right for
-   * an in-memory store bounded at `maxTasks`; a persistent one indexes the
+   * a store bounded at `maxTasks` and held in a Map; the SQLite one indexes the
    * column instead.
    */
   listByContext(contextId: string): Task[] {
@@ -259,6 +322,9 @@ export class TaskStore {
     return this.tasks.size;
   }
 
+  /** Nothing to release: the store is a Map. Here to satisfy the interface. */
+  close(): void {}
+
   /**
    * Mutations deliberately ignore the TTL: a task being worked on right now must
    * not vanish mid-flight just because it outlived the retention window. The
@@ -298,20 +364,15 @@ export class TaskStore {
    * of its own result threw. `0` now means the exemption has no time bound.
    */
   private isProtected(id: string, task: Task): boolean {
-    if (!isActive(task)) return false;
-    if (this.activeGraceMs <= 0) return true;
-
     const created = this.createdAt.get(id);
     if (created === undefined) return false;
-
-    return this.clock() - created <= this.activeGraceMs;
+    return isProtectedAt(task.status.state, created, this.clock(), this.activeGraceMs);
   }
 
   private isExpired(id: string): boolean {
-    if (this.ttlMs <= 0) return false;
     const created = this.createdAt.get(id);
     if (created === undefined) return false;
-    return this.clock() - created > this.ttlMs;
+    return isExpiredAt(created, this.clock(), this.ttlMs);
   }
 
   private delete(id: string): void {
@@ -350,10 +411,6 @@ export class TaskStore {
     }
     return undefined;
   }
-}
-
-function isActive(task: Task): boolean {
-  return ACTIVE_STATES.has(task.status.state);
 }
 
 function now(): string {

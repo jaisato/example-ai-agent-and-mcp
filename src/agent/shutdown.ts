@@ -4,6 +4,8 @@ import type { Logger } from "../shared/logger.js";
 export interface ShutdownDeps {
   server: Pick<Server, "close" | "closeIdleConnections" | "closeAllConnections">;
   mcp: { stop(): Promise<void> };
+  /** The task store, closed last so an in-flight request can still write to it. */
+  tasks?: { close(): void };
   logger: Logger;
   /** Hard deadline for the whole shutdown, in ms; past it the process exits 1. */
   timeoutMs: number;
@@ -14,7 +16,7 @@ export type Shutdown = (signal: string) => Promise<void>;
 
 /**
  * Graceful shutdown: stop accepting connections, let in-flight requests
- * finish, stop the MCP child, exit 0.
+ * finish, stop the MCP child, close the task store, exit 0.
  *
  * Idempotent: a second SIGTERM - an orchestrator's retry, an operator's
  * ctrl-c twice - joins the shutdown already in progress instead of starting
@@ -36,7 +38,7 @@ export function createShutdown(deps: ShutdownDeps): Shutdown {
 }
 
 async function run(signal: string, deps: ShutdownDeps): Promise<void> {
-  const { server, mcp, logger, timeoutMs, exit } = deps;
+  const { server, mcp, tasks, logger, timeoutMs, exit } = deps;
   logger.info({ signal, timeoutMs }, "shutting down");
 
   let exited = false;
@@ -62,6 +64,13 @@ async function run(signal: string, deps: ShutdownDeps): Promise<void> {
   await mcp.stop().catch((err: unknown) => {
     logger.warn({ err }, "stopping the MCP server failed");
   });
+  // Last: a persistent store has a file handle and a WAL to check-point, and
+  // nothing may still be mid-write by the time it goes.
+  try {
+    tasks?.close();
+  } catch (err) {
+    logger.warn({ err }, "closing the task store failed");
+  }
   clearTimeout(hardStop);
   logger.info("shutdown complete");
   finish(0);

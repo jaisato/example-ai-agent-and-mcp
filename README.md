@@ -117,7 +117,8 @@ src/
 │   ├── agent-card.ts   # /.well-known/agent.json
 │   ├── executor.ts     # Claude tool-use loop, MCP tools as Anthropic tools
 │   ├── mcp-client.ts   # MCP SDK client wrapper (spawn, reconnect, listTools, callTool)
-│   ├── task-store.ts   # in-memory task lifecycle + state machine + retention
+│   ├── task-store.ts   # TaskStore interface, state machine, retention, memory impl
+│   ├── sqlite-task-store.ts # the same contract, in one SQLite file (opt-in)
 │   ├── stream.ts       # SSE writer + A2A status/artifact event builders
 │   ├── history.ts      # prior turns of a contextId, bounded, for the model
 │   ├── runs.ts         # in-flight runs, one AbortController per task
@@ -192,10 +193,16 @@ validation — and the HTTP status policy are described in
   lifecycle change as a `status-update`, with keep-alive comments every 15 s and
   the run aborted when the client hangs up. Only `tasks/resubscribe` (rejoining
   a stream after a dropped connection) and push notifications are left out.
-- **Persistence.** `TaskStore` and the MCP `KnowledgeBase` are in-memory /
-  JSON-on-disk. Replace them with Postgres / Redis for anything real. The
-  knowledge base validates its file on load (Zod) and serializes writes, so a
-  corrupt or concurrently-written file won't crash the server.
+- **Persistence.** `TaskStore` is an interface with two implementations:
+  `InMemoryTaskStore` (the default) and `SqliteTaskStore`
+  (`A2A_TASK_STORE=sqlite`, file at `A2A_TASK_STORE_PATH`), which keeps tasks
+  across a restart in one WAL-mode file whose schema migrates itself on open.
+  Both are driven by the same test suite, so retention behaves identically.
+  SQLite is still one file on one host: several replicas want a Redis or
+  Postgres implementation of the same interface, which is the point of it
+  being an interface. The MCP `KnowledgeBase` stays JSON-on-disk; it validates
+  its file on load (Zod) and serializes atomic writes, so a corrupt or
+  concurrently-written file won't crash the server.
 - **AuthN/Z, CORS, rate limiting.** A2A leaves auth to the transport. These are
   implemented but **off by default** so the example runs with zero config; flip
   them on with environment variables (see `.env.example`):

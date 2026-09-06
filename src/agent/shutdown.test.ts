@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createServer, request as httpRequest, Agent, type Server } from "node:http";
 import { buildServer } from "./server.js";
-import { TaskStore } from "./task-store.js";
+import { InMemoryTaskStore } from "./task-store.js";
 import { buildAgentCard } from "./agent-card.js";
 import { createShutdown } from "./shutdown.js";
 import type { AgentExecutor, ExecutorResult } from "./executor.js";
@@ -40,7 +40,7 @@ async function liveServer() {
   const app = buildServer({
     card: buildAgentCard("http://localhost"),
     executor: { run } as unknown as AgentExecutor,
-    tasks: new TaskStore(),
+    tasks: new InMemoryTaskStore(),
     logger: makeLogger(),
   });
   const server = createServer(app);
