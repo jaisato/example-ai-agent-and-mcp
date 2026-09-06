@@ -5,6 +5,7 @@ import type { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdi
 import {
   childEnv,
   collectText,
+  describeResult,
   forwardLines,
   McpToolClient,
   McpToolFailed,
@@ -26,6 +27,59 @@ describe("collectText", () => {
     expect(collectText(undefined)).toBe("");
     expect(collectText("nope")).toBe("");
     expect(collectText(null)).toBe("");
+  });
+});
+
+describe("describeResult", () => {
+  /**
+   * A tool may legitimately answer with structured output and, per the spec, an
+   * empty `content` beside it. Reading text blocks alone turned that into
+   * "(empty tool response)": the model lost the answer it had asked for and
+   * either invented one or called the tool again - which for a tool with side
+   * effects is the worse half of the two.
+   */
+  it("serialises structured output when there are no blocks to read", () => {
+    expect(describeResult({ content: [], structuredContent: { total: 3 } })).toBe(
+      '{\n  "total": 3\n}',
+    );
+  });
+
+  it("does not repeat structured output a server already mirrored into text", () => {
+    const out = describeResult({
+      content: [{ type: "text", text: "3 notes" }],
+      structuredContent: { total: 3 },
+    });
+    expect(out).toBe("3 notes");
+  });
+
+  it("names a resource and carries its text", () => {
+    expect(
+      describeResult({
+        content: [{ type: "resource", resource: { uri: "kb://notes/1", text: "the note" } }],
+      }),
+    ).toBe("[resource kb://notes/1]\nthe note");
+  });
+
+  /** An image belongs in the context as "there is one", never as its base64. */
+  it("names a non-text block instead of dropping it or inlining it", () => {
+    const out = describeResult({
+      content: [{ type: "image", mimeType: "image/png", data: "iVBORw0KGgo".repeat(500) }],
+    });
+    expect(out).toBe("[image (image/png)]");
+  });
+
+  it("keeps text blocks exactly as they were", () => {
+    expect(describeResult({ content: [{ type: "text", text: "plain" }] })).toBe("plain");
+    expect(describeResult({ content: [] })).toBe("");
+    expect(describeResult(undefined)).toBe("");
+  });
+
+  it("says so rather than throwing when the structured output will not serialise", () => {
+    const cyclic: Record<string, unknown> = {};
+    cyclic.self = cyclic;
+    expect(describeResult({ content: [], structuredContent: cyclic })).toMatch(
+      /could not be serialised/,
+    );
   });
 });
 
@@ -190,6 +244,42 @@ describe("McpToolClient", () => {
     expect(second).toBe(first);
     expect(created[0]?.listTools).toHaveBeenCalledOnce();
     expect(logger.info).toHaveBeenCalledWith({ pid: 4242 }, "MCP client connected");
+  });
+
+  /**
+   * `tools/list` is paginated. Reading one page cached it as the whole set, so
+   * the tools after it were never shown to the model and could not be called
+   * for the life of the connection.
+   */
+  it("follows every tools/list cursor before caching", async () => {
+    const client = fakeClient({
+      listTools: vi
+        .fn()
+        .mockResolvedValueOnce({ tools: [{ name: "one" }], nextCursor: "page-2" })
+        .mockResolvedValueOnce({ tools: [{ name: "two" }], nextCursor: "page-3" })
+        .mockResolvedValueOnce({ tools: [{ name: "three" }] }),
+    });
+    const { mcp } = makeMcp({ clients: [client] });
+
+    await mcp.start();
+    const tools = await mcp.listTools();
+
+    expect(tools.map((t) => t.name)).toEqual(["one", "two", "three"]);
+    expect(client.listTools).toHaveBeenNthCalledWith(2, { cursor: "page-2" }, expect.anything());
+  });
+
+  it("stops rather than spinning on a server whose cursor never advances", async () => {
+    const client = fakeClient({
+      listTools: vi.fn().mockResolvedValue({ tools: [{ name: "one" }], nextCursor: "same" }),
+    });
+    const { mcp } = makeMcp({ clients: [client] });
+
+    await mcp.start();
+    const tools = await mcp.listTools();
+
+    // The first page, then one more that repeats the cursor, and no third.
+    expect(client.listTools).toHaveBeenCalledTimes(2);
+    expect(tools).toHaveLength(2);
   });
 
   it("normalises tool results and surfaces tool errors with their text", async () => {

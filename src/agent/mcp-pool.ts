@@ -17,6 +17,18 @@ export const NAMESPACE_SEPARATOR = "__";
 export const MAX_SERVERS = 10;
 
 /**
+ * What Claude accepts as a tool name: `^[a-zA-Z0-9_-]{1,128}$`.
+ *
+ * A qualified name has to satisfy it, and an MCP server's own names need not:
+ * the MCP spec puts no such restriction on them, so a perfectly valid
+ * `files.read` - or a name long enough that the server prefix pushes it past
+ * 128 - produced a `messages.create` the API rejects outright. That is one
+ * unusable server taking the whole agent's answer with it, before the model is
+ * even asked.
+ */
+const CLAUDE_TOOL_NAME = /^[a-zA-Z0-9_-]{1,128}$/;
+
+/**
  * A server name has to survive being half of a tool name, so it may not contain
  * the separator, and it has to be legible to the model, so it is kept to the
  * characters a tool name allows anyway.
@@ -192,7 +204,20 @@ export class McpToolPool implements ToolProvider {
       [...this.clients].map(async ([name, client]) => {
         try {
           const tools = await client.listTools(options);
-          return tools.map((tool) => ({ ...tool, name: qualify(name, tool.name) }));
+          return tools.flatMap((tool) => {
+            const qualified = qualify(name, tool.name);
+            if (!CLAUDE_TOOL_NAME.test(qualified)) {
+              // Dropped rather than advertised: a name the API refuses fails
+              // the whole request, so one such tool would cost every answer.
+              // The rest of the server's tools keep working.
+              this.logger.warn(
+                { mcpServer: name, tool: tool.name, qualified },
+                "tool not advertised: the namespaced name is not one Claude accepts",
+              );
+              return [];
+            }
+            return [{ ...tool, name: qualified }];
+          });
         } catch (err) {
           if (!(err instanceof McpUnavailableError)) {
             this.logger.warn({ err, mcpServer: name }, "listing tools failed");

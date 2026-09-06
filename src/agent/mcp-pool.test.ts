@@ -201,6 +201,24 @@ describe("McpToolPool", () => {
     expect(logger.warn).not.toHaveBeenCalled();
   });
 
+  /**
+   * Claude accepts `^[a-zA-Z0-9_-]{1,128}$` as a tool name; MCP puts no such
+   * restriction on a server's own. A valid `files.read`, or a name the server
+   * prefix pushes past 128, therefore produced a messages.create the API
+   * rejects outright - one unusable server taking every answer with it, before
+   * the model was even asked.
+   */
+  it("does not advertise a namespaced name Claude would reject", async () => {
+    const kb = fakeServer(["kb_search", "files.read", `x${"y".repeat(130)}`]);
+    const { pool, logger } = makePool({ kb });
+
+    expect((await pool.listTools()).map((t) => t.name)).toEqual(["kb__kb_search"]);
+    expect(logger.warn).toHaveBeenCalledWith(
+      expect.objectContaining({ mcpServer: "kb", tool: "files.read" }),
+      expect.stringContaining("not one Claude accepts"),
+    );
+  });
+
   it("logs and skips a server whose tool listing fails for another reason", async () => {
     const kb = fakeServer(["kb_search"]);
     const broken = fakeServer(["x"], {

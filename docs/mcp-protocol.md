@@ -69,6 +69,31 @@ For a remote MCP server you would swap the transport for
 `StreamableHTTPClientTransport` or `SSEClientTransport`. The rest of the
 agent code (tool listing, tool calls) stays the same.
 
+## Reading the server's answers
+
+Two things the client does with what a server sends back, both of which bit:
+
+- **`tools/list` is paginated.** A server with more tools than its page size
+  answers with a `nextCursor`; taking the first page as the whole set left the
+  tools after it unadvertised, and therefore uncallable, for the life of the
+  connection. Every cursor is followed (up to 50 pages, so a cursor that does
+  not advance cannot spin) before the list is cached.
+- **A tool result is not only text.** `structuredContent` may arrive with an
+  empty `content` array, and a result may carry an embedded resource or an
+  image with no text block at all. Reading text blocks alone turned each of
+  those into `"(empty tool response)"`, so the model lost the answer and either
+  invented one or called the tool again — the worse half of the two when the
+  tool has side effects. Structured output is serialised (only when the blocks
+  said nothing, so a server that mirrors it into text is not read out twice), a
+  resource carries its text, and anything else is named — `[image (image/png)]`
+  — rather than inlined as base64.
+
+When several servers are pooled, a tool is advertised as `server__tool`, and a
+qualified name that is not `^[a-zA-Z0-9_-]{1,128}$` — Claude's tool-name rule,
+which MCP does not impose on a server's own names — is dropped with a warning
+instead of advertised. The API rejects the whole `messages.create` over one bad
+name, so advertising it would cost every answer rather than that one tool.
+
 ## Tool definitions
 
 `McpServer.registerTool` registers a tool with a zod schema; the SDK validates

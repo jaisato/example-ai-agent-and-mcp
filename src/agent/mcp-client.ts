@@ -137,17 +137,39 @@ export class McpToolClient implements ToolProvider {
     return this.healthy;
   }
 
+  /**
+   * Every tool the server advertises, cached until the connection is replaced.
+   *
+   * `tools/list` is paginated, and a server with more tools than its page size
+   * answers the first page with a `nextCursor`. Reading one page cached that
+   * page as the whole set: the tools after it were never shown to the model and
+   * could not be called for the life of the connection. The pages are followed
+   * to the end, with a bound on how many: a server that keeps handing back a
+   * cursor - a bug, or a cursor that does not advance - must not spin here.
+   */
   async listTools(options: McpCallOptions = {}): Promise<McpToolDescriptor[]> {
     if (this.toolsCache) return this.toolsCache;
-    const { tools } = await this.expectConnected().listTools(undefined, { signal: options.signal });
-    this.toolsCache = tools.map((t) => ({
-      name: t.name,
-      description: t.description ?? "",
-      inputSchema: (t.inputSchema as Record<string, unknown>) ?? {
-        type: "object",
-        properties: {},
-      },
-    }));
+    const client = this.expectConnected();
+    const tools: McpToolDescriptor[] = [];
+    let cursor: string | undefined;
+
+    for (let page = 0; page < MAX_TOOL_PAGES; page++) {
+      const answer = await client.listTools(cursor ? { cursor } : undefined, {
+        signal: options.signal,
+      });
+      for (const t of answer.tools) {
+        tools.push({
+          name: t.name,
+          description: t.description ?? "",
+          inputSchema: t.inputSchema ?? { type: "object", properties: {} },
+        });
+      }
+      const next = answer.nextCursor;
+      if (!next || next === cursor) break;
+      cursor = next;
+    }
+
+    this.toolsCache = tools;
     return this.toolsCache;
   }
 
@@ -159,8 +181,8 @@ export class McpToolClient implements ToolProvider {
     const result = await this.expectConnected().callTool({ name, arguments: args }, undefined, {
       signal: options.signal,
     });
-    if (result.isError) throw new McpToolFailed(name, collectText(result.content));
-    return collectText(result.content) || "(empty tool response)";
+    if (result.isError) throw new McpToolFailed(name, describeResult(result));
+    return describeResult(result) || "(empty tool response)";
   }
 
   /**
@@ -275,6 +297,79 @@ export class McpToolClient implements ToolProvider {
   private expectConnected(): Client {
     if (!this.connection || !this.healthy) throw new McpUnavailableError();
     return this.connection.client;
+  }
+}
+
+/** Pages of `tools/list` this follows before giving up on a server's cursor. */
+const MAX_TOOL_PAGES = 50;
+
+/**
+ * A tool result as the model should read it.
+ *
+ * Text blocks are the common case and stay exactly as they were. What the old
+ * `collectText` alone could not see is everything else a tool may legitimately
+ * answer with: `structuredContent` (with, per the spec, an empty `content` for
+ * a server that does not duplicate it), an embedded resource, an image. Each of
+ * those came back as "(empty tool response)", so the model lost the answer it
+ * had asked for and either invented one or called the tool again - which for a
+ * tool with side effects is the worse half of the two.
+ */
+export function describeResult(result: unknown): string {
+  if (!result || typeof result !== "object") return "";
+  const { content, structuredContent } = result as {
+    content?: unknown;
+    structuredContent?: unknown;
+  };
+
+  const parts = [collectText(content), describeBlocks(content)].filter(Boolean);
+  if (parts.length === 0 && structuredContent !== undefined) {
+    // Only when the blocks said nothing: a server that mirrors its structured
+    // output into a text block must not have it read out twice.
+    return safeJson(structuredContent);
+  }
+  return parts.join("\n");
+}
+
+/**
+ * The non-text blocks, named rather than rendered: an image or a 200 KB PDF
+ * belongs in the model's context as "there is one, here is what it is", not as
+ * its base64. An embedded resource carries its text when it has any, which is
+ * the one case where the payload is what the caller asked for.
+ */
+function describeBlocks(content: unknown): string {
+  if (!Array.isArray(content)) return "";
+  const lines: string[] = [];
+
+  for (const block of content) {
+    if (!block || typeof block !== "object") continue;
+    const { type } = block as { type?: string };
+    if (type === undefined || type === "text") continue;
+
+    if (type === "resource") {
+      const resource = (block as { resource?: { uri?: string; text?: string; mimeType?: string } })
+        .resource;
+      const uri = resource?.uri ?? "(no uri)";
+      lines.push(
+        resource?.text !== undefined
+          ? `[resource ${uri}]\n${resource.text}`
+          : `[resource ${uri}${resource?.mimeType ? ` (${resource.mimeType})` : ""}]`,
+      );
+      continue;
+    }
+
+    const mime = (block as { mimeType?: string }).mimeType;
+    lines.push(`[${type}${mime ? ` (${mime})` : ""}]`);
+  }
+
+  return lines.join("\n");
+}
+
+/** JSON the model can read, or a note that the value would not serialise. */
+function safeJson(value: unknown): string {
+  try {
+    return JSON.stringify(value, null, 2) ?? "";
+  } catch {
+    return "(structured content that could not be serialised)";
   }
 }
 
