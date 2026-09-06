@@ -44,6 +44,8 @@ export interface AgentDeps {
   mcp?: ToolProvider;
   /** Binds the app; defaults to `app.listen(port)`. */
   listen?: (app: Express, port: number) => Promise<Server>;
+  /** Where the tasks live; defaults to what A2A_TASK_STORE asks for. */
+  tasks?: TaskStore;
   /** Where SIGINT/SIGTERM come from; defaults to `process`. */
   signals?: NodeJS.EventEmitter;
   exit?: (code: number) => void;
@@ -73,6 +75,11 @@ export async function startAgent(deps: AgentDeps = {}): Promise<RunningAgent> {
   const model = env.ANTHROPIC_MODEL || "claude-sonnet-5";
 
   const mcp = deps.mcp ?? toolPool(env, logger);
+  // Outside the try so the catch can close it: the SQLite backend holds a file
+  // handle (and its WAL) from the moment it opens, and a caller that catches
+  // this rejection and retries in the same process would leak one per attempt.
+  let tasks: TaskStore | undefined;
+
   await mcp.start();
   try {
     logger.info({ tools: (await mcp.listTools()).map((t) => t.name) }, "MCP tools loaded");
@@ -88,7 +95,7 @@ export async function startAgent(deps: AgentDeps = {}): Promise<RunningAgent> {
       maxRetries: numberEnv(env.ANTHROPIC_MAX_RETRIES, DEFAULT_MAX_RETRIES, 0),
       runTimeoutMs: numberEnv(env.A2A_EXECUTOR_TIMEOUT_MS, DEFAULT_RUN_TIMEOUT_MS, 0),
     });
-    const tasks = await createTaskStore(env);
+    tasks = deps.tasks ?? (await createTaskStore(env));
     const security = securityFromEnv(env);
     const card = buildAgentCard(publicUrl, { authRequired: Boolean(security.authToken) });
 
@@ -137,8 +144,15 @@ export async function startAgent(deps: AgentDeps = {}): Promise<RunningAgent> {
     }
     return { server, mcp, shutdown };
   } catch (err) {
-    // Do not leave the child process behind when the agent itself cannot start.
+    // Do not leave the child process - or an open database - behind when the
+    // agent itself cannot start.
     await mcp.stop().catch(() => undefined);
+    try {
+      tasks?.close();
+    } catch {
+      // Closing a store that never opened properly is not worth masking the
+      // real failure for.
+    }
     throw err;
   }
 }
@@ -288,6 +302,19 @@ export function securityFromEnv(env: NodeJS.ProcessEnv): SecurityOptions {
   sec.maxBatch = numberEnv(env.A2A_MAX_BATCH, DEFAULT_MAX_BATCH);
   const trustProxy = trustProxyEnv(env.A2A_TRUST_PROXY);
   if (trustProxy !== undefined) sec.trustProxy = trustProxy;
+  // `true` tells Express to believe the whole X-Forwarded-For chain, so
+  // req.ip becomes whatever the caller put at its left end - a new "address"
+  // on every request, and the per-IP limit counts to one each time. It is the
+  // configuration express-rate-limit itself refuses as
+  // ERR_ERL_PERMISSIVE_TRUST_PROXY. Without a limiter it is merely imprecise
+  // logging; with one it is the limiter switched off, so say so at boot.
+  if (sec.rateLimit && sec.trustProxy === true) {
+    throw new ConfigError(
+      "A2A_TRUST_PROXY=true cannot be combined with A2A_RATE_LIMIT: a caller could set X-Forwarded-For " +
+        "freely and never hit the limit. Set the number of proxies in front of this agent " +
+        '(A2A_TRUST_PROXY=1), or name them (A2A_TRUST_PROXY="10.0.0.0/8").',
+    );
+  }
   return sec;
 }
 

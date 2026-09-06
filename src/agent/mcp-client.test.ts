@@ -375,6 +375,40 @@ describe("McpToolClient", () => {
     expect(created).toHaveLength(1);
   });
 
+  /**
+   * stop() can only close what it can see. A reconnect timer that fired just
+   * before shutdown leaves a connect() in flight, and publishing its result
+   * afterwards marked the pool healthy again and left the child it had just
+   * spawned running past the agent's own exit.
+   */
+  it("closes a connection that finishes after stop() instead of publishing it", async () => {
+    vi.useFakeTimers();
+    let letTheSlowConnectFinish: (() => void) | undefined;
+    const slow = fakeClient({
+      connect: vi.fn(
+        () =>
+          new Promise<void>((resolve) => {
+            letTheSlowConnectFinish = resolve;
+          }),
+      ),
+    });
+    const { mcp, created } = makeMcp({ clients: [fakeClient(), slow] });
+    await mcp.start();
+
+    // The child exits, a reconnect is scheduled and starts connecting...
+    created[0]?.onclose?.();
+    await vi.advanceTimersByTimeAsync(100);
+    expect(created).toHaveLength(2);
+
+    // ...and the agent shuts down while that connect is still pending.
+    await mcp.stop();
+    letTheSlowConnectFinish?.();
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(slow.close).toHaveBeenCalledOnce();
+    expect(mcp.isHealthy()).toBe(false);
+  });
+
   it("kills the child when it does not exit within the stop timeout", async () => {
     const kill = vi.fn();
     const client = fakeClient({ close: vi.fn(() => new Promise<void>(() => undefined)) });

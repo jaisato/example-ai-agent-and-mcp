@@ -18,7 +18,7 @@ import {
   type RunningAgent,
 } from "./index.js";
 import { McpToolPool } from "./mcp-pool.js";
-import { InMemoryTaskStore } from "./task-store.js";
+import { InMemoryTaskStore, type TaskStore } from "./task-store.js";
 import type { McpToolClient } from "./mcp-client.js";
 import type { Logger } from "../shared/logger.js";
 
@@ -152,6 +152,34 @@ describe("startAgent", () => {
     expect(mcp.stop).toHaveBeenCalledOnce();
   });
 
+  /**
+   * The SQLite backend holds a file handle - and its WAL - from the moment it
+   * opens. Only the MCP child used to be cleaned up here, so a caller that
+   * caught this rejection and retried in the same process leaked one store per
+   * attempt.
+   */
+  it("closes the task store too when the port cannot be bound", async () => {
+    const mcp = fakeMcp();
+    const tasks = { ...new InMemoryTaskStore(), close: vi.fn() } as unknown as TaskStore;
+    const listen = vi
+      .fn()
+      .mockRejectedValue(Object.assign(new Error("bind"), { code: "EADDRINUSE" }));
+
+    await expect(
+      startAgent({
+        env: BASE_ENV,
+        logger: makeLogger(),
+        mcp,
+        tasks,
+        listen,
+        signals: new EventEmitter(),
+      }),
+    ).rejects.toThrow("bind");
+
+    expect(mcp.stop).toHaveBeenCalledOnce();
+    expect(tasks.close).toHaveBeenCalledOnce();
+  });
+
   it("propagates an MCP start failure", async () => {
     const mcp = fakeMcp();
     mcp.start.mockRejectedValue(new Error("spawn ENOENT"));
@@ -187,6 +215,28 @@ describe("securityFromEnv", () => {
       maxBatch: 2,
       trustProxy: 1,
     });
+  });
+
+  /**
+   * `trust proxy: true` makes Express believe the whole X-Forwarded-For chain,
+   * so req.ip is whatever the caller puts at its left end: a fresh "address"
+   * per request, and the per-IP limit counts to one every time. Off on its own
+   * that is imprecise logging; with a limiter it is the limiter disabled, and
+   * silently. express-rate-limit calls the same pairing
+   * ERR_ERL_PERMISSIVE_TRUST_PROXY.
+   */
+  it("refuses to trust every proxy while rate limiting", () => {
+    expect(() => securityFromEnv({ A2A_TRUST_PROXY: "true", A2A_RATE_LIMIT: "30" })).toThrow(
+      ConfigError,
+    );
+    expect(() => securityFromEnv({ A2A_TRUST_PROXY: "true", A2A_RATE_LIMIT: "30" })).toThrow(
+      /X-Forwarded-For/,
+    );
+
+    // A bounded hop count is what the limiter can count on, and no limiter
+    // means nothing to bypass.
+    expect(securityFromEnv({ A2A_TRUST_PROXY: "1", A2A_RATE_LIMIT: "30" }).trustProxy).toBe(1);
+    expect(securityFromEnv({ A2A_TRUST_PROXY: "true" }).trustProxy).toBe(true);
   });
 
   it("treats a zero or garbage rate limit as disabled", () => {

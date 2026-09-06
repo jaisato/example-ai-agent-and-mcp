@@ -221,6 +221,16 @@ export class McpToolClient implements ToolProvider {
     client.onclose = () => this.onConnectionClosed(client);
     await client.connect(transport);
 
+    // stop() only closes what it can see. A reconnect timer that fired just
+    // before shutdown is still awaiting this connect, and publishing it now
+    // would mark the pool healthy again and leave the child it just spawned
+    // running after the agent is gone.
+    if (this.stopped) {
+      await client.close().catch(() => undefined);
+
+      return;
+    }
+
     this.connection = { client, transport };
     this.healthy = true;
     this.reconnectAttempts = 0;
