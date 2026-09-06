@@ -11,7 +11,7 @@ import type {
   ToolUseBlock,
 } from "@anthropic-ai/sdk/resources/messages.mjs";
 import type { Logger } from "../shared/logger.js";
-import type { McpToolClient } from "./mcp-client.js";
+import type { ToolProvider } from "./mcp-client.js";
 import { toToolError, type ToolError } from "./tool-error.js";
 
 const SYSTEM_PROMPT = `You are the Knowledge Agent, an A2A-compatible agent.
@@ -20,10 +20,12 @@ knowledge base.
 
 Rules:
 - Always check the knowledge base before answering factual questions about its
-  contents. Use kb_search; only fall back to your own knowledge if the search
-  returns nothing relevant.
+  contents. Use the search tool; only fall back to your own knowledge if the
+  search returns nothing relevant.
 - Cite the note titles you used in your final answer.
-- When the user asks you to remember something, call kb_add.
+- When the user asks you to remember something, use the tool that adds a note.
+- Tool names are prefixed with the server that provides them, in the form
+  server__tool. Call them exactly as listed; never invent or change a prefix.
 - Keep replies concise and in the user's language.
 
 When a tool call fails you get a JSON object in place of its output:
@@ -174,7 +176,7 @@ export class AgentExecutor {
   private readonly runTimeoutMs: number;
 
   constructor(
-    private readonly mcp: McpToolClient,
+    private readonly mcp: ToolProvider,
     private readonly logger: Logger,
     opts: ExecutorOptions,
   ) {

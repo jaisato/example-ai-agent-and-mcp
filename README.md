@@ -117,6 +117,7 @@ src/
 │   ├── agent-card.ts   # /.well-known/agent.json
 │   ├── executor.ts     # Claude tool-use loop, MCP tools as Anthropic tools
 │   ├── mcp-client.ts   # MCP SDK client wrapper (spawn, reconnect, listTools, callTool)
+│   ├── mcp-pool.ts     # N MCP servers behind one ToolProvider, tools namespaced
 │   ├── task-store.ts   # TaskStore interface, state machine, retention, memory impl
 │   ├── sqlite-task-store.ts # the same contract, in one SQLite file (opt-in)
 │   ├── stream.ts       # SSE writer + A2A status/artifact event builders

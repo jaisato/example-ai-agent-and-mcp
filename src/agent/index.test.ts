@@ -7,13 +7,17 @@ import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  BUNDLED_SERVER_NAME,
   ConfigError,
   createTaskStore,
   DEFAULT_TASK_STORE_PATH,
+  readiness,
   securityFromEnv,
   startAgent,
+  toolPool,
   type RunningAgent,
 } from "./index.js";
+import { McpToolPool } from "./mcp-pool.js";
 import { InMemoryTaskStore } from "./task-store.js";
 import type { McpToolClient } from "./mcp-client.js";
 import type { Logger } from "../shared/logger.js";
@@ -258,5 +262,83 @@ describe("createTaskStore", () => {
 
   it("has a default path so sqlite needs only the one variable", () => {
     expect(DEFAULT_TASK_STORE_PATH).toMatch(/\.sqlite$/);
+  });
+});
+
+describe("toolPool", () => {
+  const logger = makeLogger();
+
+  it("manages the bundled knowledge server when MCP_SERVERS is unset", () => {
+    const pool = toolPool({}, logger);
+    expect(pool).toBeInstanceOf(McpToolPool);
+    expect(pool.servers).toEqual([BUNDLED_SERVER_NAME]);
+  });
+
+  it("manages exactly what MCP_SERVERS names", () => {
+    const pool = toolPool(
+      {
+        MCP_SERVERS: JSON.stringify([
+          { name: "kb", command: "node", args: ["kb.js"] },
+          { name: "tickets", command: "./tickets" },
+        ]),
+      },
+      logger,
+    );
+    expect(pool.servers).toEqual(["kb", "tickets"]);
+  });
+
+  it("reports a malformed MCP_SERVERS as a configuration error", () => {
+    // The entrypoint prints a ConfigError and exits 1 rather than logging a
+    // stack, so a typo in the server list reads as what it is.
+    expect(() => toolPool({ MCP_SERVERS: "{not json" }, logger)).toThrow(ConfigError);
+    expect(() => toolPool({ MCP_SERVERS: '[{"name":"kb"}]' }, logger)).toThrow(/MCP_SERVERS/);
+  });
+});
+
+describe("readiness", () => {
+  function pool(health: Record<string, boolean>) {
+    return toolPoolDouble(health);
+  }
+
+  function toolPoolDouble(health: Record<string, boolean>) {
+    const p = toolPool(
+      {
+        MCP_SERVERS: JSON.stringify(Object.keys(health).map((name) => ({ name, command: "node" }))),
+      },
+      logger,
+    );
+    vi.spyOn(p, "health").mockReturnValue(
+      Object.entries(health).map(([name, healthy]) => ({ name, healthy })),
+    );
+    vi.spyOn(p, "isHealthy").mockReturnValue(Object.values(health).every(Boolean));
+    return p;
+  }
+
+  const logger = makeLogger();
+
+  it("is ready with a per-server breakdown when every server is up", () => {
+    expect(readiness(pool({ kb: true, tickets: true }))).toEqual({
+      ready: true,
+      details: { servers: { kb: "ok", tickets: "ok" } },
+    });
+  });
+
+  it("names the servers that are down", () => {
+    expect(readiness(pool({ kb: true, tickets: false, docs: false }))).toEqual({
+      ready: false,
+      reason: "MCP servers not connected: tickets, docs",
+      details: { servers: { kb: "ok", tickets: "unavailable", docs: "unavailable" } },
+    });
+  });
+
+  it("falls back to a plain reason for a provider that is not a pool", () => {
+    const provider = {
+      isHealthy: () => false,
+      start: vi.fn(),
+      stop: vi.fn(),
+      listTools: vi.fn(),
+      callTool: vi.fn(),
+    };
+    expect(readiness(provider)).toEqual({ ready: false, reason: "MCP server not connected" });
   });
 });

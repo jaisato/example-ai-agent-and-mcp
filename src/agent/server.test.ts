@@ -188,6 +188,28 @@ describe("discovery + health", () => {
     const { app } = makeApp();
     expect((await request(app).get("/readyz")).status).toBe(200);
   });
+
+  it("reports per-server detail, ready or not", async () => {
+    // With several tool servers, "not ready" alone leaves an operator guessing
+    // which one to look at.
+    const details = { servers: { kb: "ok", tickets: "unavailable" } };
+    const notReady = await request(
+      makeApp({
+        readiness: () => ({ ready: false, reason: "MCP servers not connected: tickets", details }),
+      }).app,
+    ).get("/readyz");
+    expect(notReady.status).toBe(503);
+    expect(notReady.body).toEqual({
+      status: "unavailable",
+      reason: "MCP servers not connected: tickets",
+      details,
+    });
+
+    const ready = await request(
+      makeApp({ readiness: () => ({ ready: true, details: { servers: { kb: "ok" } } }) }).app,
+    ).get("/readyz");
+    expect(ready.body).toEqual({ status: "ok", details: { servers: { kb: "ok" } } });
+  });
 });
 
 describe("JSON-RPC dispatch", () => {

@@ -15,12 +15,14 @@ import {
   DEFAULT_REQUEST_TIMEOUT_MS,
   DEFAULT_RUN_TIMEOUT_MS,
 } from "./executor.js";
-import { McpToolClient } from "./mcp-client.js";
+import type { ToolProvider } from "./mcp-client.js";
+import { McpServersConfigError, McpToolPool, parseMcpServers } from "./mcp-pool.js";
 import {
   buildServer,
   DEFAULT_MAX_BATCH,
   DEFAULT_MAX_INPUT_CHARS,
   DEFAULT_MAX_PARTS,
+  type ReadinessProbe,
   type SecurityOptions,
 } from "./server.js";
 import { DEFAULT_CONTEXT_MAX_CHARS, DEFAULT_CONTEXT_MAX_MESSAGES } from "./history.js";
@@ -38,8 +40,8 @@ export class ConfigError extends Error {}
 export interface AgentDeps {
   env?: NodeJS.ProcessEnv;
   logger?: Logger;
-  /** The MCP tool client; defaults to spawning the bundled knowledge-base server. */
-  mcp?: McpToolClient;
+  /** The tool provider; defaults to the pool described by MCP_SERVERS. */
+  mcp?: ToolProvider;
   /** Binds the app; defaults to `app.listen(port)`. */
   listen?: (app: Express, port: number) => Promise<Server>;
   /** Where SIGINT/SIGTERM come from; defaults to `process`. */
@@ -49,7 +51,7 @@ export interface AgentDeps {
 
 export interface RunningAgent {
   server: Server;
-  mcp: McpToolClient;
+  mcp: ToolProvider;
   shutdown: Shutdown;
 }
 
@@ -70,7 +72,7 @@ export async function startAgent(deps: AgentDeps = {}): Promise<RunningAgent> {
   const publicUrl = env.A2A_PUBLIC_URL || `http://localhost:${port}`;
   const model = env.ANTHROPIC_MODEL || "claude-sonnet-5";
 
-  const mcp = deps.mcp ?? bundledMcp(logger);
+  const mcp = deps.mcp ?? toolPool(env, logger);
   await mcp.start();
   try {
     logger.info({ tools: (await mcp.listTools()).map((t) => t.name) }, "MCP tools loaded");
@@ -105,9 +107,8 @@ export async function startAgent(deps: AgentDeps = {}): Promise<RunningAgent> {
         maxMessages: numberEnv(env.A2A_CONTEXT_MAX_MESSAGES, DEFAULT_CONTEXT_MAX_MESSAGES, 0),
         maxChars: numberEnv(env.A2A_CONTEXT_MAX_CHARS, DEFAULT_CONTEXT_MAX_CHARS, 0),
       },
-      // The MCP child is the one dependency a request cannot do without.
-      readiness: () =>
-        mcp.isHealthy() ? { ready: true } : { ready: false, reason: "MCP server not connected" },
+      // The tool servers are the one dependency a request cannot do without.
+      readiness: () => readiness(mcp),
     });
     const server = await (deps.listen ?? listen)(app, port);
     logger.info(
@@ -187,20 +188,69 @@ function describe(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
+/** The name the bundled knowledge server is given when MCP_SERVERS is unset. */
+export const BUNDLED_SERVER_NAME = "kb";
+
+/**
+ * The tool servers this agent manages: whatever MCP_SERVERS names, or the
+ * bundled knowledge server on its own so the example runs with no config.
+ */
+export function toolPool(env: NodeJS.ProcessEnv, logger: Logger): McpToolPool {
+  let servers;
+  try {
+    servers = parseMcpServers(env.MCP_SERVERS);
+  } catch (err) {
+    throw err instanceof McpServersConfigError ? new ConfigError(err.message) : err;
+  }
+  return new McpToolPool({
+    servers: servers ?? [bundledServer()],
+    logger: logger.child({ scope: "mcp" }),
+  });
+}
+
 /**
  * The bundled MCP server, spawned alongside the agent over stdio. In dev we run
  * the TypeScript source via tsx; from a compiled `dist` build we run the
  * emitted .js directly so no dev tooling is needed at runtime.
  */
-function bundledMcp(logger: Logger): McpToolClient {
+function bundledServer() {
   const here = dirname(fileURLToPath(import.meta.url));
   const compiled = import.meta.url.endsWith(".js");
   const mcpEntry = resolve(here, "..", "mcp-server", compiled ? "index.js" : "index.ts");
-  return new McpToolClient({
+  return {
+    name: BUNDLED_SERVER_NAME,
     command: process.execPath, // node binary running the agent
     args: compiled ? [mcpEntry] : ["--import", "tsx", mcpEntry],
-    logger: logger.child({ scope: "mcp-client" }),
-  });
+  };
+}
+
+/**
+ * `/readyz`, which with several tool servers has to say *which* one is down:
+ * "not ready" alone leaves an operator to guess, and the answer decides
+ * whether to restart the agent or fix something else.
+ */
+export function readiness(mcp: ToolProvider): ReturnType<ReadinessProbe> {
+  const details =
+    mcp instanceof McpToolPool
+      ? {
+          servers: Object.fromEntries(
+            mcp.health().map(({ name, healthy }) => [name, healthy ? "ok" : "unavailable"]),
+          ),
+        }
+      : undefined;
+  if (mcp.isHealthy()) return { ready: true, ...(details ? { details } : {}) };
+
+  const down =
+    mcp instanceof McpToolPool
+      ? mcp
+          .health()
+          .filter((s) => !s.healthy)
+          .map((s) => s.name)
+      : [];
+  const reason = down.length
+    ? `MCP servers not connected: ${down.join(", ")}`
+    : "MCP server not connected";
+  return { ready: false, reason, ...(details ? { details } : {}) };
 }
 
 /** `app.listen` as a promise that rejects on bind errors (EADDRINUSE, EACCES) instead of crashing later. */

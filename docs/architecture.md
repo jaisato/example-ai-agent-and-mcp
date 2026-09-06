@@ -140,9 +140,11 @@ for a second deployment.
   model turns and tool calls — shares one deadline (`A2A_EXECUTOR_TIMEOUT_MS`).
   Past it the task ends `failed` with a message that says it timed out.
 - **MCP child crash.** The client notices the connection closing: it marks
-  itself unhealthy (`/readyz` → 503), drops the cached tool list, fails tool
-  calls fast with `McpUnavailableError`, and reconnects with exponential
-  backoff. The child's stderr is logged line by line at `warn`.
+  itself unhealthy (`/readyz` → 503, naming that server), drops the cached tool
+  list, fails tool calls fast with `McpUnavailableError`, and reconnects with
+  exponential backoff. The child's stderr is logged line by line at `warn`.
+  With several servers configured, only the crashed one's tools disappear from
+  the next `listTools`; the others keep working.
 - **LLM error.** Bubbles up; `server.ts` transitions the task to `failed`
   with a generic status message; the real error is logged, never echoed.
 - **Caller cancels.** `tasks/cancel` records `canceled` in the store and then

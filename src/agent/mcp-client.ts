@@ -40,10 +40,35 @@ export interface McpCallOptions {
   signal?: AbortSignal;
 }
 
+/**
+ * The tools an agent can call, and how it learns about them.
+ *
+ * The executor consumes this rather than a class, so one MCP server
+ * (`McpToolClient`) and several (`McpToolPool`) are the same thing to it.
+ * Everything the loop needs is here: what exists, how to call it, and whether
+ * it is worth trying right now.
+ */
+export interface ToolProvider {
+  /** Connects. Rejects when the tools cannot be reached at all. */
+  start(): Promise<void>;
+  /** Whether tool calls can be expected to work right now; drives `/readyz`. */
+  isHealthy(): boolean;
+  listTools(options?: McpCallOptions): Promise<McpToolDescriptor[]>;
+  callTool(name: string, args: Record<string, unknown>, options?: McpCallOptions): Promise<string>;
+  /** Releases everything held, child processes included. Idempotent. */
+  stop(): Promise<void>;
+}
+
 export interface McpToolClientOptions {
   command: string;
   args: string[];
   logger: Logger;
+  /**
+   * Extra environment for the child, merged on top of CHILD_ENV_ALLOWLIST.
+   * The allowlist stops the parent's secrets leaking by default; a variable
+   * named here is an operator saying this child needs it, which is different.
+   */
+  env?: Record<string, string>;
   /**
    * Backoff for reconnecting after the child exits: the delay doubles from
    * `baseDelayMs` up to `maxDelayMs`. `maxAttempts: 0` (the default) retries
@@ -75,7 +100,7 @@ const DEFAULT_STOP_TIMEOUT_MS = 5_000;
  * disconnected reject with McpUnavailableError, and the tool cache is dropped
  * because the next server may advertise a different set.
  */
-export class McpToolClient {
+export class McpToolClient implements ToolProvider {
   private connection?: { client: Client; transport: StdioClientTransport };
   private toolsCache?: McpToolDescriptor[];
   private healthy = false;
@@ -182,7 +207,7 @@ export class McpToolClient {
     const transport = this.createTransport({
       command: this.opts.command,
       args: this.opts.args,
-      env: childEnv(process.env),
+      env: { ...childEnv(process.env), ...this.opts.env },
       stderr: "pipe",
     });
     // The stream exists before the child does, so nothing it prints at startup

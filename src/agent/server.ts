@@ -100,8 +100,14 @@ export interface StreamingOptions {
  */
 export type ContextOptions = ContextLimits;
 
-/** Answers `/readyz`: whether the agent can serve a request right now, and if not, why. */
-export type ReadinessProbe = () => { ready: true } | { ready: false; reason: string };
+/**
+ * Answers `/readyz`: whether the agent can serve a request right now, and if
+ * not, why. `details` is reported either way - with several tool servers,
+ * "not ready" is not useful until it says which one is down.
+ */
+export type ReadinessProbe = () =>
+  | { ready: true; details?: Record<string, unknown> }
+  | { ready: false; reason: string; details?: Record<string, unknown> };
 
 export interface BuildServerOpts {
   card: AgentCard;
@@ -210,11 +216,12 @@ export function buildServer({
   // is down should stay up (it reconnects) but stop receiving traffic.
   app.get("/readyz", (_req, res) => {
     const state = isReady();
+    const details = state.details ? { details: state.details } : {};
     if (state.ready) {
-      res.json({ status: "ok" });
+      res.json({ status: "ok", ...details });
       return;
     }
-    res.status(503).json({ status: "unavailable", reason: state.reason });
+    res.status(503).json({ status: "unavailable", reason: state.reason, ...details });
   });
 
   // Optional middleware applied only to the JSON-RPC endpoint. Both run before

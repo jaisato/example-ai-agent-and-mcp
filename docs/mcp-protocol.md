@@ -7,8 +7,42 @@ In this repo:
 
 - The **server** lives in `src/mcp-server/` and exposes three tools backed by
   a small JSON knowledge base: `kb_search`, `kb_add`, `kb_list`.
-- The **client** lives in `src/agent/mcp-client.ts` and is consumed by the
-  agent's tool-use loop.
+- The **client** lives in `src/agent/mcp-client.ts`, and `src/agent/mcp-pool.ts`
+  runs one per configured server behind a single `ToolProvider` that the
+  agent's tool-use loop consumes.
+
+## One agent, several servers
+
+`McpToolPool` (`src/agent/mcp-pool.ts`) is what the executor actually talks to;
+`McpToolClient` is one server behind it. `MCP_SERVERS` is a JSON array of
+`{name, command, args?, env?}` and defaults to the bundled knowledge server
+alone, named `kb`:
+
+```jsonc
+MCP_SERVERS=[
+  { "name": "kb", "command": "node", "args": ["dist/mcp-server/index.js"] },
+  { "name": "tickets", "command": "./tickets-mcp", "env": { "TICKETS_URL": "..." } }
+]
+```
+
+- **Tools are namespaced.** Every tool is advertised as `<server>__<tool>` -
+  `kb__kb_search`, `tickets__search` - and `callTool` routes on that prefix.
+  The prefix is unconditional, including with a single server: a name that
+  changes shape when a second server appears is a name nobody can reason about.
+  A prefix that names no server is answered with MCP `MethodNotFound`, which
+  the agent turns into `invalid_arguments` so the model corrects the name
+  rather than retrying it.
+- **Servers fail independently.** Each has its own connection, tool cache,
+  health flag and reconnect backoff. One child crashing removes only its own
+  tools from the next `listTools`; the rest keep working, and it reconnects.
+- **Except at boot.** `start()` rejects if any configured server fails to
+  connect, after stopping the ones that did: an agent that comes up green while
+  silently missing half its tools is worse than one that refuses to come up.
+- **`/readyz` names names.** It reports `details.servers` as
+  `{"kb": "ok", "tickets": "unavailable"}` and 503s while any server is down.
+- **`env` is per server**, merged on top of the allowlist the agent forwards to
+  a child. The allowlist stops the parent's secrets leaking by default; a
+  variable named in the config is an operator saying this child needs it.
 
 ## Transport
 
