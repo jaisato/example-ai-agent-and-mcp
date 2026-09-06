@@ -102,7 +102,7 @@ as a result with `isError: true`, which the agent hands to the model as a
 | Tool        | Does                           | Annotations                         |
 | ----------- | ------------------------------ | ----------------------------------- |
 | `kb_search` | ranked full-text search        | `readOnlyHint`                      |
-| `kb_list`   | every note                     | `readOnlyHint`                      |
+| `kb_list`   | one page of notes              | `readOnlyHint`                      |
 | `kb_get`    | one note by id                 | `readOnlyHint`                      |
 | `kb_add`    | append a note                  | —                                   |
 | `kb_update` | change title, body and/or tags | `idempotentHint`                    |
@@ -114,6 +114,17 @@ you leave out, keeps `id` and `createdAt`, and re-checks the size cap — a note
 cannot grow past `MCP_KB_MAX_NOTE_CHARS` by being edited into it. Every write
 goes through the same serialised, temp-file-plus-rename path as `kb_add`, so a
 failed update or delete leaves both memory and the file exactly as they were.
+
+`kb_list` takes `limit` (20 by default, 50 at most) and `offset`, and says how
+many notes there are and where the next page starts. Unpaged it returned every
+note in full — up to `MCP_KB_MAX_NOTES` of them, each up to
+`MCP_KB_MAX_NOTE_CHARS` long — so one call could bury the model's context, and
+the caller paid for all of it to answer a question about one note.
+
+The caps also apply when the store is opened: a file written under a higher
+limit is served up to them, with a warning naming how much is held back and
+which limit to raise. The file is never rewritten to fit, so nothing is lost to
+a setting.
 
 A missing id is a tool error naming the id (`No note with id …`), not a crash
 and not a silent no-op. A write that fails for any other reason answers "The

@@ -32,6 +32,12 @@ import {
   type Note,
 } from "./store.js";
 
+/** Notes one kb_list call returns when the caller does not say. */
+export const DEFAULT_LIST_PAGE = 20;
+
+/** The most it will return however large a limit is asked for. */
+export const MAX_LIST_PAGE = 50;
+
 /** The URI a note is addressable at, and cited by. */
 export function noteUri(id: string): string {
   return `kb://notes/${id}`;
@@ -100,14 +106,53 @@ export function createKbServer(kb: KnowledgeBase): McpServer {
     "kb_list",
     {
       title: "List notes",
-      description: "List every note currently in the knowledge base.",
+      description:
+        "List the notes in the knowledge base, newest last. One page at a time: " +
+        "the reply says how many there are in total and where the next page starts.",
+      // Unpaged, this returned every note in full - up to MCP_KB_MAX_NOTES of
+      // them, each up to MCP_KB_MAX_NOTE_CHARS long. One call could bury the
+      // model's context, and the caller paid for all of it, to answer a
+      // question about one note.
+      inputSchema: {
+        limit: z
+          .number()
+          .int()
+          .min(1)
+          .max(MAX_LIST_PAGE)
+          .optional()
+          .describe(`Notes to return (default ${DEFAULT_LIST_PAGE}, max ${MAX_LIST_PAGE}).`),
+        offset: z.number().int().min(0).optional().describe("Notes to skip (default 0)."),
+      },
       annotations: { readOnlyHint: true },
     },
-    () => {
-      const all = kb.list();
+    ({ limit, offset }) => {
+      const total = kb.count();
+      const from = offset ?? 0;
+      const page = kb.page(from, limit ?? DEFAULT_LIST_PAGE);
+
+      if (!page.length) {
+        return {
+          content: [
+            {
+              type: "text",
+              text: total
+                ? `No notes at offset ${from}; the knowledge base holds ${total}.`
+                : "Knowledge base is empty.",
+            },
+          ],
+        };
+      }
+
+      const next = from + page.length;
+      const more =
+        next < total ? `\n\nMore: ${total - next} left, call again with offset ${next}.` : "";
+
       return {
         content: [
-          { type: "text", text: all.length ? formatNotes(all) : "Knowledge base is empty." },
+          {
+            type: "text",
+            text: `Notes ${from + 1}-${next} of ${total}.\n\n${formatNotes(page, from)}${more}`,
+          },
         ],
       };
     },
@@ -253,11 +298,11 @@ export async function main(deps: McpServerDeps = {}): Promise<McpServer> {
   return server;
 }
 
-function formatNotes(notes: Note[]): string {
+function formatNotes(notes: Note[], startAt = 0): string {
   return notes
     .map(
       (n, i) =>
-        `${i + 1}. ${n.title}  [${n.tags.join(", ") || "no tags"}]\n   ${noteUri(n.id)}\n   ${n.body}`,
+        `${startAt + i + 1}. ${n.title}  [${n.tags.join(", ") || "no tags"}]\n   ${noteUri(n.id)}\n   ${n.body}`,
     )
     .join("\n\n");
 }

@@ -220,6 +220,47 @@ describe("KnowledgeBase caps", () => {
       title: "12345",
     });
   });
+
+  /**
+   * The caps were applied on the way in and not on the way out, so a file
+   * written under a higher limit - or edited by hand - was loaded whole: every
+   * note held in memory, rewritten on every add, and handed to the model by
+   * kb_list. maxNotes only ever refused the *next* note.
+   */
+  it("serves only what the caps allow of a file that already exceeds them", async () => {
+    const path = join(dir, "kb.json");
+    const stored = (id: number, body: string) => ({
+      id: `0000000${id}-0000-4000-8000-00000000000${id}`,
+      title: `n${id}`,
+      body,
+      tags: [],
+      createdAt: "2024-01-01T00:00:00.000Z",
+    });
+    await writeFile(
+      path,
+      JSON.stringify({
+        notes: [stored(1, "ok"), stored(2, "x".repeat(50)), stored(3, "ok"), stored(4, "ok")],
+      }),
+      "utf8",
+    );
+    const onWarn = vi.fn();
+
+    const kb = await KnowledgeBase.open(path, { maxNotes: 2, maxNoteChars: 10, onWarn });
+
+    // The oversized note is gone whatever its position, and of what is left
+    // the first two survive - what the store would have accepted anyway.
+    expect(kb.list().map((n) => n.title)).toEqual(["n1", "n3"]);
+    expect(onWarn.mock.calls.map((c) => String(c[0]))).toEqual([
+      expect.stringContaining("longer than the 10-character limit"),
+      expect.stringContaining("more than the limit of 2"),
+    ]);
+
+    // And the file is untouched: raising the caps brings everything back.
+    const onDisk = JSON.parse(await readFile(path, "utf8")) as { notes: { title: string }[] };
+    expect(onDisk.notes.map((n) => n.title)).toEqual(["n1", "n2", "n3", "n4"]);
+    const raised = await KnowledgeBase.open(path, { maxNotes: 10, maxNoteChars: 1000 });
+    expect(raised.list()).toHaveLength(4);
+  });
 });
 
 describe("KnowledgeBase.add", () => {

@@ -213,7 +213,10 @@ describe("runClient", () => {
 
     const code = await runClient(["hello"], deps);
 
-    expect(code).toBe(0);
+    // And exits non-zero: reaching a final state is not reaching a good one,
+    // and a script that only checks the exit code read the agent's own report
+    // of failure as success.
+    expect(code).toBe(1);
     expect(out).toEqual(["Agent error: the request timed out."]);
     expect(err.at(-1)).toMatch(/state=failed/);
   });
@@ -504,9 +507,19 @@ describe("runClient --stream", () => {
     );
     const { deps, out, err } = streamIo(fetchFn);
 
-    expect(await runClient(["--stream", "hi"], deps)).toBe(0);
+    expect(await runClient(["--stream", "hi"], deps)).toBe(1);
     expect(out).toEqual(["Agent error: it broke"]);
     expect(err.at(-1)).toMatch(/state=failed/);
+  });
+
+  it("exits 1 when the stream ends canceled, and 0 only when it completes", async () => {
+    const canceled = streamingFetch(
+      sseBody(ok(task), ok(statusEvent("canceled", true, "Canceled by the operator"))),
+    );
+    expect(await runClient(["--stream", "hi"], streamIo(canceled.fetchFn).deps)).toBe(1);
+
+    const completed = streamingFetch(sseBody(ok(task), ok(statusEvent("completed", true))));
+    expect(await runClient(["--stream", "hi"], streamIo(completed.fetchFn).deps)).toBe(0);
   });
 
   it("exits 1 when the stream ends before the task is terminal", async () => {

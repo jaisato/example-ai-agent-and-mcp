@@ -190,7 +190,7 @@ export async function runClient(rawArgs: string[], io: Partial<ClientIo> = {}): 
     stdout(answerText(task));
     const truncated = isTruncated(task) ? " truncated" : "";
     stderr(`\n[task ${task.id} state=${task.status.state}${truncated}]`);
-    return 0;
+    return succeeded(task.status.state, args.cancel !== undefined) ? 0 : 1;
   } catch (err) {
     stderr(err instanceof Error ? err.message : String(err));
     return 1;
@@ -282,7 +282,22 @@ async function printStream(
     return 1;
   }
 
-  return 0;
+  // Reaching a final state is not the same as reaching a good one. A task the
+  // agent reports as failed exited 0, so a script that only checks the exit
+  // code read the agent's own report of failure as success - and the reason,
+  // printed on stderr, was the only place it appeared.
+  return succeeded(state, false) ? 0 : 1;
+}
+
+/**
+ * Whether a terminal state is the outcome the caller asked for.
+ *
+ * "completed" is an answer; "failed", "rejected", "canceled" and a task parked
+ * at "input-required" are not. `--cancel` is the exception: reaching
+ * "canceled" is exactly what it went to do.
+ */
+function succeeded(state: string | undefined, cancelling: boolean): boolean {
+  return state === (cancelling ? "canceled" : "completed");
 }
 
 async function fetchAgentCard(

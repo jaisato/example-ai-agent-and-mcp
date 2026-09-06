@@ -117,7 +117,8 @@ export class KnowledgeBase {
 
     try {
       const parsed = KbFileSchema.parse(JSON.parse(raw));
-      return new KnowledgeBase(path, parsed.notes, caps);
+
+      return new KnowledgeBase(path, withinCaps(parsed.notes, caps, onWarn, path), caps);
     } catch (err) {
       // Malformed JSON or schema mismatch: don't crash the server, but don't
       // write seed data over whatever the file still holds either. Move it
@@ -137,6 +138,19 @@ export class KnowledgeBase {
 
   list(): Note[] {
     return [...this.notes];
+  }
+
+  /** How many notes the store holds. */
+  count(): number {
+    return this.notes.length;
+  }
+
+  /**
+   * One window of the notes, in insertion order. Copies only what it returns:
+   * a caller that wants a page must not pay for, or be handed, the whole store.
+   */
+  page(offset: number, limit: number): Note[] {
+    return this.notes.slice(offset, offset + limit).map((note) => ({ ...note }));
   }
 
   /** One note by id, or undefined. A copy: the caller must not edit the store. */
@@ -244,7 +258,7 @@ export class KnowledgeBase {
   }
 
   private checkSize(note: { title: string; body: string; tags: string[] }): void {
-    const size = note.title.length + note.body.length + note.tags.join("").length;
+    const size = noteSize(note);
     if (size > this.maxNoteChars) {
       throw new Error(`note is too large (${size} characters; the limit is ${this.maxNoteChars})`);
     }
@@ -304,6 +318,53 @@ function score(note: Note, terms: readonly string[]): number {
     if (matches(body, term)) total += BODY_WEIGHT;
   }
   return total;
+}
+
+/** Title, body and tags together - the size the cap is expressed in. */
+function noteSize(note: { title: string; body: string; tags: string[] }): number {
+  return note.title.length + note.body.length + note.tags.join("").length;
+}
+
+/**
+ * The stored notes, cut down to what the configured caps allow.
+ *
+ * The caps were applied on the way in and not on the way out, so a file
+ * written under a higher limit - or edited by hand - was loaded whole: every
+ * note of it held in memory, rewritten on every add, and handed to the model
+ * by kb_list. `maxNotes` only ever refused the *next* note, which is the one
+ * case that was already bounded.
+ *
+ * Notes past the count cap are the newest ones, so what survives is what the
+ * store would have accepted in the first place, and an oversized note goes
+ * whatever its position. The file itself is left exactly as it is: raising the
+ * cap again brings everything back, and nothing is lost to a setting.
+ */
+function withinCaps(
+  notes: Note[],
+  caps: { maxNotes: number; maxNoteChars: number },
+  onWarn: (message: string, err?: unknown) => void,
+  path: string,
+): Note[] {
+  const sized = notes.filter((note) => noteSize(note) <= caps.maxNoteChars);
+  const kept = sized.slice(0, caps.maxNotes);
+
+  const oversized = notes.length - sized.length;
+  const surplus = sized.length - kept.length;
+
+  if (oversized > 0) {
+    onWarn(
+      `knowledge base at ${path} holds ${oversized} note(s) longer than the ${caps.maxNoteChars}-character limit; ` +
+        `they are not served this run. The file is unchanged - raise MCP_KB_MAX_NOTE_CHARS to load them.`,
+    );
+  }
+  if (surplus > 0) {
+    onWarn(
+      `knowledge base at ${path} holds ${sized.length} notes, more than the limit of ${caps.maxNotes}; ` +
+        `serving the first ${caps.maxNotes}. The file is unchanged - raise MCP_KB_MAX_NOTES to load them all.`,
+    );
+  }
+
+  return kept;
 }
 
 function seedNotes(): Note[] {

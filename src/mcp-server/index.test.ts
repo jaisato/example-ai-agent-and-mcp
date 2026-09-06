@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { createKbServer, main, noteUri } from "./index.js";
+import { createKbServer, DEFAULT_LIST_PAGE, main, MAX_LIST_PAGE, noteUri } from "./index.js";
 import { DEFAULT_MAX_NOTE_CHARS, KnowledgeBase } from "./store.js";
 import { collectText } from "../agent/mcp-client.js";
 
@@ -89,6 +89,49 @@ describe("createKbServer", () => {
     );
     const onDisk = JSON.parse(await readFile(path, "utf8")) as { notes: { title: string }[] };
     expect(onDisk.notes.map((n) => n.title)).toContain("Runbook");
+  });
+
+  /**
+   * Unpaged, kb_list returned every note in full - up to MCP_KB_MAX_NOTES of
+   * them, each up to MCP_KB_MAX_NOTE_CHARS long. One call could bury the
+   * model's context, and the caller paid for all of it.
+   */
+  it("returns one page of notes and says where the next one starts", async () => {
+    const kb = await KnowledgeBase.open(undefined);
+    const seeded = kb.count();
+    for (let i = 0; i < DEFAULT_LIST_PAGE + 3; i++) {
+      await kb.add({ title: `Note ${i}`, body: `body ${i}` });
+    }
+    const total = seeded + DEFAULT_LIST_PAGE + 3;
+    const client = await connect(createKbServer(kb));
+
+    const first = await callText(client, "kb_list", {});
+    expect(first.text).toMatch(new RegExp(`^Notes 1-${DEFAULT_LIST_PAGE} of ${total}\\.`));
+    expect(first.text).toMatch(
+      new RegExp(
+        `More: ${total - DEFAULT_LIST_PAGE} left, call again with offset ${DEFAULT_LIST_PAGE}\\.$`,
+      ),
+    );
+    expect(first.text.match(/kb:\/\/notes\//g)).toHaveLength(DEFAULT_LIST_PAGE);
+
+    const rest = await callText(client, "kb_list", { offset: DEFAULT_LIST_PAGE });
+    expect(rest.text).toMatch(
+      new RegExp(`^Notes ${DEFAULT_LIST_PAGE + 1}-${total} of ${total}\\.`),
+    );
+    expect(rest.text).not.toMatch(/More:/);
+    // The numbering continues rather than starting over at 1.
+    expect(rest.text).toContain(`${DEFAULT_LIST_PAGE + 1}. `);
+
+    const past = await callText(client, "kb_list", { offset: total });
+    expect(past.text).toBe(`No notes at offset ${total}; the knowledge base holds ${total}.`);
+  });
+
+  it("refuses a page larger than the cap instead of serving it", async () => {
+    const client = await connect(createKbServer(await KnowledgeBase.open(undefined)));
+
+    const tooMany = await callText(client, "kb_list", { limit: MAX_LIST_PAGE + 1 });
+
+    expect(tooMany.isError).toBe(true);
   });
 
   it("says so when the knowledge base is empty", async () => {
