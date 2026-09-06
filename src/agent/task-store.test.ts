@@ -489,3 +489,38 @@ describe("TaskStore.cancel", () => {
     expect(() => expiring.cancel(task.id)).toThrow(UnknownTask);
   });
 });
+
+describe("TaskStore.listByContext", () => {
+  it("returns the tasks of one conversation, oldest first", () => {
+    const store = new TaskStore();
+    const first = store.create({ contextId: "ctx-a", userMessage: userMessage("one") });
+    store.create({ contextId: "ctx-b", userMessage: userMessage("other conversation") });
+    const second = store.create({ contextId: "ctx-a", userMessage: userMessage("two") });
+
+    expect(store.listByContext("ctx-a").map((t) => t.id)).toEqual([first.id, second.id]);
+    expect(store.listByContext("ctx-b")).toHaveLength(1);
+  });
+
+  it("is empty for a context nothing has been stored under", () => {
+    expect(new TaskStore().listByContext("never-seen")).toEqual([]);
+  });
+
+  it("leaves out tasks that have expired", () => {
+    let clockValue = 0;
+    const store = new TaskStore({ ttlMs: 100, activeGraceMs: 1, clock: () => clockValue });
+    const old = store.create({ contextId: "ctx", userMessage: userMessage("old") });
+    store.setStatus(old.id, "completed");
+    clockValue += 1_000;
+    const fresh = store.create({ contextId: "ctx", userMessage: userMessage("fresh") });
+
+    expect(store.listByContext("ctx").map((t) => t.id)).toEqual([fresh.id]);
+  });
+
+  it("groups every task created without a contextId under its own", () => {
+    const store = new TaskStore();
+    const a = store.create({ userMessage: userMessage() });
+    const b = store.create({ userMessage: userMessage() });
+    expect(a.contextId).not.toBe(b.contextId);
+    expect(store.listByContext(a.contextId).map((t) => t.id)).toEqual([a.id]);
+  });
+});

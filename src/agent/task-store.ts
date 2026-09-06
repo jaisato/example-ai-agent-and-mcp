@@ -208,6 +208,25 @@ export class TaskStore {
   }
 
   /**
+   * Every task of one conversation, oldest first, expired ones dropped.
+   *
+   * A2A groups turns by `contextId`: each message creates its own task, and the
+   * conversation is the tasks that share the id. This is what lets a later
+   * message see the earlier ones (see `history.ts`). A linear scan is right for
+   * an in-memory store bounded at `maxTasks`; a persistent one indexes the
+   * column instead.
+   */
+  listByContext(contextId: string): Task[] {
+    const out: Task[] = [];
+    // A copy of the keys: `get` evicts expired tasks as it reads them.
+    for (const id of [...this.tasks.keys()]) {
+      const task = this.get(id);
+      if (task && task.contextId === contextId) out.push(task);
+    }
+    return out;
+  }
+
+  /**
    * Moves a task to `canceled`, which only `submitted` and `working` allow.
    *
    * The state machine is the single source of truth for "cancelable", so a

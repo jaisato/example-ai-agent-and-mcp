@@ -144,6 +144,41 @@ The bundled CLI client speaks it with `--stream`:
 npm run client -- --stream "Summarise every note."
 ```
 
+## Conversation continuity (`contextId`)
+
+A2A gives every turn its own `Task`; what ties a conversation together is the
+`contextId` those tasks share. The agent uses it:
+
+- A message with **no** `contextId` starts a new conversation, and the task it
+  creates carries the generated id. Send it back on the next message.
+- A message with a **known** `contextId` continues that conversation: the
+  earlier user and agent turns are replayed to the model before the new one.
+- A message with an **unknown** `contextId` starts a conversation _under that
+  id_. The ids are the caller's to choose; rejecting one would lock out any
+  client that generates its own.
+- With no `contextId` but a `taskId` the agent still holds, the conversation is
+  the one that task belongs to.
+
+What gets replayed, and what does not:
+
+| Replayed                         | Left out                                           |
+| -------------------------------- | -------------------------------------------------- |
+| User and agent messages, as text | Tool calls and their results                       |
+|                                  | `data` parts (a payload for a program, not a turn) |
+|                                  | Status messages ("the request was canceled")       |
+
+Tool traces are the _how_ of a previous answer, not the conversation: they are
+the most expensive thing in a task by token count, they go stale as soon as the
+knowledge base changes, and the answer they produced is already in the agent
+message. The detail stays available in the task artifacts.
+
+The replay is bounded by `A2A_CONTEXT_MAX_MESSAGES` (20) and
+`A2A_CONTEXT_MAX_CHARS` (20000), newest turns kept; setting either to `0`
+answers every message on its own. The turns handed to the model always
+alternate and end with an agent turn - consecutive same-role turns are merged
+and a question nobody answered (its task failed or was canceled) is dropped -
+because the Messages API rejects two turns of the same role in a row.
+
 ## `tasks/cancel`
 
 ```json

@@ -3,6 +3,7 @@ import { createServer, type Server } from "node:http";
 import request from "supertest";
 import {
   buildServer,
+  type ContextOptions,
   type ReadinessProbe,
   type SecurityOptions,
   type StreamingOptions,
@@ -33,6 +34,7 @@ function makeApp(
     run?: RunFn;
     security?: SecurityOptions;
     streaming?: StreamingOptions;
+    context?: ContextOptions;
     tasks?: TaskStore;
     readiness?: ReadinessProbe;
   } = {},
@@ -48,6 +50,7 @@ function makeApp(
     logger: noopLogger,
     security: opts.security,
     streaming: opts.streaming,
+    context: opts.context,
     readiness: opts.readiness,
   });
   return { app, executor, tasks };
@@ -689,6 +692,148 @@ describe("tasks/cancel", () => {
 
     const res = await request(app).post("/").send(cancelCall(task.id));
     expect(res.body.result.status.state).toBe("canceled");
+  });
+});
+
+describe("conversation continuity", () => {
+  function sendInContext(text: string, contextId?: string, taskId?: string) {
+    return {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "message/send",
+      params: {
+        message: {
+          messageId: `m-${text}`,
+          role: "user",
+          parts: [{ kind: "text", text }],
+          ...(contextId ? { contextId } : {}),
+          ...(taskId ? { taskId } : {}),
+        },
+      },
+    };
+  }
+
+  /** The `history` the executor was handed on its n-th run. */
+  function historyOf(executor: ReturnType<typeof makeApp>["executor"], n: number) {
+    return executor.run.mock.calls[n]?.[1]?.history;
+  }
+
+  it("replays the earlier turns of the same context to the executor", async () => {
+    const { app, executor } = makeApp({ run: async (text) => answer(`re: ${text}`) });
+
+    const first = await request(app).post("/").send(sendInContext("what is a2a?"));
+    const contextId = first.body.result.contextId as string;
+    await request(app).post("/").send(sendInContext("and mcp?", contextId));
+
+    expect(historyOf(executor, 0)).toEqual([]);
+    expect(historyOf(executor, 1)).toEqual([
+      { role: "user", text: "what is a2a?" },
+      { role: "assistant", text: "re: what is a2a?" },
+    ]);
+  });
+
+  it("does not feed the new message back as though it had been asked already", async () => {
+    const { app, executor } = makeApp();
+    const first = await request(app).post("/").send(sendInContext("one"));
+    await request(app)
+      .post("/")
+      .send(sendInContext("two", first.body.result.contextId as string));
+
+    expect(JSON.stringify(historyOf(executor, 1))).not.toContain('"two"');
+  });
+
+  it("starts a fresh conversation under a contextId it has never seen", async () => {
+    const { app, executor } = makeApp();
+    const res = await request(app).post("/").send(sendInContext("hello", "client-chosen-id"));
+
+    expect(res.body.result.contextId).toBe("client-chosen-id");
+    expect(historyOf(executor, 0)).toEqual([]);
+  });
+
+  it("finds the conversation through a taskId when no contextId is given", async () => {
+    const { app, executor } = makeApp({ run: async (text) => answer(`re: ${text}`) });
+    const first = await request(app).post("/").send(sendInContext("first"));
+    const taskId = first.body.result.id as string;
+
+    const second = await request(app)
+      .post("/")
+      .send(sendInContext("second", undefined, taskId));
+
+    expect(second.body.result.contextId).toBe(first.body.result.contextId);
+    expect(historyOf(executor, 1)).toEqual([
+      { role: "user", text: "first" },
+      { role: "assistant", text: "re: first" },
+    ]);
+  });
+
+  it("starts a fresh conversation when the taskId is unknown", async () => {
+    const { app, executor } = makeApp();
+    const res = await request(app)
+      .post("/")
+      .send(sendInContext("hi", undefined, "gone"));
+    expect(res.body.result.contextId).toBeTypeOf("string");
+    expect(historyOf(executor, 0)).toEqual([]);
+  });
+
+  it("keeps separate conversations apart", async () => {
+    const { app, executor } = makeApp({ run: async (text) => answer(`re: ${text}`) });
+    await request(app).post("/").send(sendInContext("about cats", "ctx-cats"));
+    await request(app).post("/").send(sendInContext("about dogs", "ctx-dogs"));
+    await request(app).post("/").send(sendInContext("more", "ctx-dogs"));
+
+    expect(JSON.stringify(historyOf(executor, 2))).not.toContain("cats");
+    expect(JSON.stringify(historyOf(executor, 2))).toContain("dogs");
+  });
+
+  it("bounds the replay with the configured limits", async () => {
+    const { app, executor } = makeApp({
+      context: { maxMessages: 2 },
+      run: async (text) => answer(`re: ${text}`),
+    });
+    for (const text of ["one", "two", "three"]) {
+      await request(app).post("/").send(sendInContext(text, "ctx"));
+    }
+    expect(historyOf(executor, 3 - 1)).toEqual([
+      { role: "user", text: "two" },
+      { role: "assistant", text: "re: two" },
+    ]);
+  });
+
+  it("answers every message on its own when continuity is turned off", async () => {
+    const { app, executor } = makeApp({ context: { maxMessages: 0 } });
+    await request(app).post("/").send(sendInContext("one", "ctx"));
+    await request(app).post("/").send(sendInContext("two", "ctx"));
+    expect(historyOf(executor, 1)).toEqual([]);
+  });
+
+  it("continues a conversation over message/stream too", async () => {
+    const { app, executor } = makeApp({ run: async (text) => answer(`re: ${text}`) });
+    const first = await request(app).post("/").send(sendInContext("first"));
+    const contextId = first.body.result.contextId as string;
+
+    const events = results(
+      await collectStream(await listen(app), {
+        jsonrpc: "2.0",
+        id: "s",
+        method: "message/stream",
+        params: {
+          message: {
+            messageId: "m2",
+            role: "user",
+            parts: [{ kind: "text", text: "second" }],
+            contextId,
+          },
+        },
+      }),
+    );
+
+    const task = events[0];
+    if (task?.kind !== "task") throw new Error("the first event is the task");
+    expect(task.contextId).toBe(contextId);
+    expect(historyOf(executor, 1)).toEqual([
+      { role: "user", text: "first" },
+      { role: "assistant", text: "re: first" },
+    ]);
   });
 });
 

@@ -119,6 +119,7 @@ src/
 │   ├── mcp-client.ts   # MCP SDK client wrapper (spawn, reconnect, listTools, callTool)
 │   ├── task-store.ts   # in-memory task lifecycle + state machine + retention
 │   ├── stream.ts       # SSE writer + A2A status/artifact event builders
+│   ├── history.ts      # prior turns of a contextId, bounded, for the model
 │   ├── runs.ts         # in-flight runs, one AbortController per task
 │   └── shutdown.ts     # idempotent, bounded graceful shutdown
 ├── client/             # CLI A2A client (Agent Card, send, --stream, --cancel)
@@ -146,7 +147,12 @@ scripts/
    `text/event-stream`, pushing the task, its status changes and the answer's
    text deltas as they happen — see
    [`docs/a2a-protocol.md`](docs/a2a-protocol.md#messagestream-sse).
-3. **Tool use.** The executor calls Claude with the user message **and** the
+3. **Continuity.** A message that reuses a `contextId` (or names a `taskId`)
+   replays that conversation's earlier user and agent turns to the model,
+   bounded by `A2A_CONTEXT_MAX_MESSAGES` / `A2A_CONTEXT_MAX_CHARS`. Tool traces
+   are not replayed - see
+   [`docs/a2a-protocol.md`](docs/a2a-protocol.md#conversation-continuity-contextid).
+4. **Tool use.** The executor calls Claude with the user message **and** the
    list of MCP tools advertised by the MCP server. When Claude returns
    `stop_reason: "tool_use"` the executor invokes the tool through the MCP
    client and feeds the result back. The loop continues until Claude returns a
@@ -154,7 +160,7 @@ scripts/
    `refusal`, and flagging an answer cut short by `max_tokens` as truncated.
    After `A2A_MAX_TOOL_TURNS` rounds (default 6) it asks for a final answer
    with tool use disabled.
-4. **Reply.** The agent appends the assistant message to the task history,
+5. **Reply.** The agent appends the assistant message to the task history,
    attaches an artifact (final text + record of tool calls) and transitions the
    task to `completed`. The Task is the JSON-RPC result.
 

@@ -23,6 +23,7 @@ import {
   DEFAULT_MAX_PARTS,
   type SecurityOptions,
 } from "./server.js";
+import { DEFAULT_CONTEXT_MAX_CHARS, DEFAULT_CONTEXT_MAX_MESSAGES } from "./history.js";
 import { createShutdown, type Shutdown } from "./shutdown.js";
 import { DEFAULT_KEEP_ALIVE_MS } from "./stream.js";
 import { TaskStore } from "./task-store.js";
@@ -105,6 +106,12 @@ export async function startAgent(deps: AgentDeps = {}): Promise<RunningAgent> {
       // Keep-alive comments hold a `message/stream` connection open through
       // proxies that drop idle sockets while the model is still thinking.
       streaming: { keepAliveMs: numberEnv(env.A2A_STREAM_KEEPALIVE_MS, DEFAULT_KEEP_ALIVE_MS) },
+      // How much of a conversation a follow-up message replays to the model.
+      // `0` on either bound answers every message on its own.
+      context: {
+        maxMessages: numberEnv(env.A2A_CONTEXT_MAX_MESSAGES, DEFAULT_CONTEXT_MAX_MESSAGES, 0),
+        maxChars: numberEnv(env.A2A_CONTEXT_MAX_CHARS, DEFAULT_CONTEXT_MAX_CHARS, 0),
+      },
       // The MCP child is the one dependency a request cannot do without.
       readiness: () =>
         mcp.isHealthy() ? { ready: true } : { ready: false, reason: "MCP server not connected" },

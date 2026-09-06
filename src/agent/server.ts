@@ -24,7 +24,9 @@ import {
   type AgentExecutor,
   type ExecutorEvent,
   type ExecutorResult,
+  type HistoryTurn,
 } from "./executor.js";
+import { buildHistory, type ContextLimits } from "./history.js";
 import type { MessageSendParamsInput } from "./rpc-schemas.js";
 import {
   formatIssues,
@@ -90,6 +92,13 @@ export interface StreamingOptions {
   keepAliveMs?: number;
 }
 
+/**
+ * How much of a conversation is replayed to the model on a follow-up message.
+ * Either bound at `0` turns continuity off: every message is answered on its
+ * own, as it was before contexts were loaded at all.
+ */
+export type ContextOptions = ContextLimits;
+
 /** Answers `/readyz`: whether the agent can serve a request right now, and if not, why. */
 export type ReadinessProbe = () => { ready: true } | { ready: false; reason: string };
 
@@ -100,6 +109,7 @@ export interface BuildServerOpts {
   logger: Logger;
   security?: SecurityOptions;
   streaming?: StreamingOptions;
+  context?: ContextOptions;
   /** Defaults to "always ready". `agent/index.ts` wires the MCP connection state in. */
   readiness?: ReadinessProbe;
 }
@@ -125,6 +135,7 @@ interface RpcContext {
   maxInputChars: number;
   maxParts: number;
   keepAliveMs: number;
+  context: ContextLimits;
 }
 
 /**
@@ -153,6 +164,7 @@ export function buildServer({
   logger,
   security,
   streaming,
+  context,
   readiness,
 }: BuildServerOpts): Express {
   const sec = security ?? {};
@@ -166,6 +178,7 @@ export function buildServer({
     maxInputChars: sec.maxInputChars ?? DEFAULT_MAX_INPUT_CHARS,
     maxParts: sec.maxParts ?? DEFAULT_MAX_PARTS,
     keepAliveMs: streaming?.keepAliveMs ?? DEFAULT_KEEP_ALIVE_MS,
+    context: context ?? {},
   };
 
   const app = express();
@@ -499,12 +512,20 @@ function cancelMessage(taskId: string, contextId?: string): Message {
 interface PreparedMessage {
   userMessage: Message;
   userText: string;
+  /** The conversation this turn belongs to; undefined starts a new one. */
+  contextId?: string;
+  /** Earlier turns of that conversation, already bounded. */
+  history: HistoryTurn[];
 }
 
 /**
- * Applies the size budget to a message the schema already accepted. Shape, role
- * and "has usable text" are settled by the schema before the request reaches
- * here, so this only deals with configuration rather than protocol.
+ * Applies the size budget to a message the schema already accepted, and
+ * resolves the conversation it continues. Shape, role and "has usable text"
+ * are settled by the schema before the request reaches here, so this only
+ * deals with configuration and context rather than protocol.
+ *
+ * The history is read *before* the new task exists, so this turn's own user
+ * message is not fed back to the model as though it had already been asked.
  */
 function prepareMessage(params: MessageSendParamsInput, ctx: RpcContext): PreparedMessage {
   const userMessage: Message = params.message;
@@ -522,19 +543,44 @@ function prepareMessage(params: MessageSendParamsInput, ctx: RpcContext): Prepar
     .map((p) => p.text)
     .join("\n")
     .trim();
-  return { userMessage, userText };
+
+  const contextId = resolveContextId(userMessage, ctx);
+  const history = contextId ? buildHistory(ctx.tasks.listByContext(contextId), ctx.context) : [];
+  return { userMessage, userText, contextId, history };
+}
+
+/**
+ * Which conversation a message belongs to.
+ *
+ * An explicit `contextId` wins - it is the caller saying so, and a `contextId`
+ * the agent has never seen simply starts a conversation under that id rather
+ * than being rejected: the ids are the caller's to choose, and refusing one
+ * would make a client that generates its own ids unable to talk to us at all.
+ * Failing that, a `taskId` naming a task we still hold identifies the
+ * conversation that task belongs to. Neither: a fresh context.
+ */
+function resolveContextId(message: Message, ctx: RpcContext): string | undefined {
+  if (message.contextId) return message.contextId;
+  if (message.taskId) return ctx.tasks.get(message.taskId)?.contextId;
+  return undefined;
 }
 
 async function handleMessageSend(params: MessageSendParamsInput, ctx: RpcContext): Promise<Task> {
-  const { userMessage, userText } = prepareMessage(params, ctx);
+  const prepared = prepareMessage(params, ctx);
 
-  const task = ctx.tasks.create({ contextId: userMessage.contextId, userMessage });
+  const task = ctx.tasks.create({
+    contextId: prepared.contextId,
+    userMessage: prepared.userMessage,
+  });
   ctx.tasks.setStatus(task.id, "working");
 
   const run = ctx.runs.start(task.id);
   let result: ExecutorResult;
   try {
-    result = await ctx.executor.run(userText, { signal: run.signal });
+    result = await ctx.executor.run(prepared.userText, {
+      signal: run.signal,
+      history: prepared.history,
+    });
   } catch (err) {
     return failTask(ctx, task, err);
   } finally {
@@ -578,7 +624,7 @@ async function handleMessageStream(
   try {
     prepared = prepareMessage(parsed.data, ctx);
     task = ctx.tasks.create({
-      contextId: prepared.userMessage.contextId,
+      contextId: prepared.contextId,
       userMessage: prepared.userMessage,
     });
   } catch (err) {
@@ -634,7 +680,11 @@ async function handleMessageStream(
 
     let result: ExecutorResult;
     try {
-      result = await ctx.executor.run(prepared.userText, { signal: run.signal, onEvent });
+      result = await ctx.executor.run(prepared.userText, {
+        signal: run.signal,
+        onEvent,
+        history: prepared.history,
+      });
     } catch (err) {
       emit(statusUpdate(failTask(ctx, task, err), true));
       return;

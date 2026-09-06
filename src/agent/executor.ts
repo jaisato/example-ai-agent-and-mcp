@@ -93,6 +93,16 @@ export type ExecutorEvent =
   | { type: "tool_call"; name: string }
   | { type: "tool_result"; name: string; isError: boolean };
 
+/**
+ * One prior turn of the conversation, as the model should see it. Text only,
+ * roles already mapped from A2A's `user`/`agent` to the API's
+ * `user`/`assistant` - see `history.ts`, which builds these from stored tasks.
+ */
+export interface HistoryTurn {
+  role: "user" | "assistant";
+  text: string;
+}
+
 export interface ExecutorRunOptions {
   /** Aborts the run; the executor combines it with its own deadline. */
   signal?: AbortSignal;
@@ -101,6 +111,12 @@ export interface ExecutorRunOptions {
    * events as they happen. Without it, calls are plain request/response.
    */
   onEvent?: (event: ExecutorEvent) => void;
+  /**
+   * Earlier turns of the same conversation, oldest first, placed before the
+   * new user message. Must alternate and end with an assistant turn; the
+   * Messages API rejects two consecutive turns of the same role.
+   */
+  history?: HistoryTurn[];
 }
 
 export type ExecutorAbortReason = "timeout" | "canceled";
@@ -157,7 +173,7 @@ export class AgentExecutor {
   async run(userText: string, opts: ExecutorRunOptions = {}): Promise<ExecutorResult> {
     const signal = this.deadline(opts.signal);
     try {
-      return await this.loop(userText, signal, opts.onEvent);
+      return await this.loop(userText, signal, opts);
     } catch (err) {
       if (signal.aborted) throw this.aborted(signal, err);
       throw err;
@@ -167,10 +183,16 @@ export class AgentExecutor {
   private async loop(
     userText: string,
     signal: AbortSignal,
-    onEvent?: (event: ExecutorEvent) => void,
+    opts: ExecutorRunOptions,
   ): Promise<ExecutorResult> {
+    const { onEvent } = opts;
     const tools = await this.buildTools(signal);
-    const messages: MessageParam[] = [{ role: "user", content: userText }];
+    const history = opts.history ?? [];
+    if (history.length > 0) this.logger.debug({ turns: history.length }, "prior turns loaded");
+    const messages: MessageParam[] = [
+      ...history.map((turn): MessageParam => ({ role: turn.role, content: turn.text })),
+      { role: "user", content: userText },
+    ];
     const toolCalls: ExecutorResult["toolCalls"] = [];
 
     for (let turn = 0; turn < this.maxToolTurns; turn++) {

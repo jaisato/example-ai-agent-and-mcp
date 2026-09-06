@@ -470,6 +470,67 @@ describe("AgentExecutor deadlines", () => {
   });
 });
 
+describe("AgentExecutor.run history", () => {
+  it("places prior turns before the new user message", async () => {
+    const create = vi.fn().mockResolvedValue({
+      stop_reason: "end_turn",
+      content: [{ type: "text", text: "the second answer" }],
+    });
+
+    await buildExecutor(create).run("and the second one?", {
+      history: [
+        { role: "user", text: "what is a2a?" },
+        { role: "assistant", text: "the first answer" },
+      ],
+    });
+
+    // The loop mutates the array it sent, appending each answer, so compare the
+    // prefix it was built with rather than the array as it stands now.
+    const messages = paramsOfCall(create, 0).messages as unknown[];
+    expect(messages.slice(0, 3)).toEqual([
+      { role: "user", content: "what is a2a?" },
+      { role: "assistant", content: "the first answer" },
+      { role: "user", content: "and the second one?" },
+    ]);
+  });
+
+  it("sends only the new message when there is no history", async () => {
+    const create = vi.fn().mockResolvedValue({
+      stop_reason: "end_turn",
+      content: [{ type: "text", text: "x" }],
+    });
+    await buildExecutor(create).run("first question", { history: [] });
+    const messages = paramsOfCall(create, 0).messages as unknown[];
+    expect(messages[0]).toEqual({ role: "user", content: "first question" });
+    // Nothing was put in front of it.
+    expect(messages.indexOf(messages[0])).toBe(0);
+  });
+
+  it("keeps the history in front of the tool-use rounds that follow", async () => {
+    const create = vi
+      .fn()
+      .mockResolvedValueOnce({
+        stop_reason: "tool_use",
+        content: [{ type: "tool_use", id: "t1", name: "kb_search", input: {} }],
+      })
+      .mockResolvedValueOnce({
+        stop_reason: "end_turn",
+        content: [{ type: "text", text: "done" }],
+      });
+
+    await buildExecutor(create).run("follow-up", {
+      history: [
+        { role: "user", text: "earlier" },
+        { role: "assistant", text: "reply" },
+      ],
+    });
+
+    const messages = paramsOfCall(create, 1).messages as { role: string; content: unknown }[];
+    expect(messages.slice(0, 3).map((m) => m.role)).toEqual(["user", "assistant", "user"]);
+    expect(messages[0]?.content).toBe("earlier");
+  });
+});
+
 describe("AgentExecutor.run streaming", () => {
   it("uses the plain request path when nobody is observing", async () => {
     const create = vi.fn().mockResolvedValue({
