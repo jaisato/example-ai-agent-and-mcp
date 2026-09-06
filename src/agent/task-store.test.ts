@@ -629,6 +629,52 @@ describe("SqliteTaskStore persistence", () => {
     expect(openSqlite().journalMode).toBe("wal");
   });
 
+  /**
+   * A crash leaves rows in `submitted` or `working` with no executor and no
+   * run-registry entry, so nothing can ever move them again: `tasks/get`
+   * reported work in progress that was not in progress, and an active task is
+   * protected from the retention sweep - so it said so for the whole grace
+   * period, and for ever with activeGraceMs 0.
+   */
+  it("fails the tasks the process that stopped was still running", () => {
+    const { open } = reopenable();
+    const first = open();
+    const submitted = first.create({ userMessage: userMessage("never started") });
+    const working = first.create({ userMessage: userMessage("half done") });
+    first.setStatus(working.id, "working");
+    const finished = first.create({ userMessage: userMessage("done") });
+    first.setStatus(finished.id, "working");
+    first.setStatus(finished.id, "completed");
+    first.close();
+
+    const reopened = open({ activeGraceMs: 0 });
+
+    expect(reopened.get(submitted.id)?.status.state).toBe("failed");
+    expect(reopened.get(working.id)?.status.state).toBe("failed");
+    expect(reopened.get(working.id)?.status.message?.parts[0]).toMatchObject({
+      kind: "text",
+      text: expect.stringContaining("stopped before this task finished"),
+    });
+    // A task that had already settled is left exactly as it was.
+    expect(reopened.get(finished.id)?.status.state).toBe("completed");
+  });
+
+  /** Failed is terminal, so the recovered task is evictable like any other. */
+  it("lets the recovered task be swept once its ttl passes", () => {
+    const { open } = reopenable();
+    const clock = { now: 1_000 };
+    const first = open({ clock: () => clock.now });
+    const task = first.create({ userMessage: userMessage("orphan") });
+    first.setStatus(task.id, "working");
+    first.close();
+
+    const reopened = open({ ttlMs: 100, clock: () => clock.now });
+    expect(reopened.get(task.id)?.status.state).toBe("failed");
+
+    clock.now = 1_000_000;
+    expect(reopened.get(task.id)).toBeUndefined();
+  });
+
   it("keeps every conversation's tasks apart across a reopen", () => {
     const { open } = reopenable();
     const first = open();

@@ -170,7 +170,15 @@ export async function runClient(rawArgs: string[], io: Partial<ClientIo> = {}): 
       return 1;
     }
 
-    if (streaming) return printStream(response, { stdout, write, stderr });
+    // A stream request refused before the stream starts - a message over
+    // A2A_MAX_INPUT_CHARS, an unknown method - is answered with an HTTP 200
+    // JSON-RPC error, deliberately: the failure is in the envelope, not in the
+    // transport. Fed to the SSE parser that yields no events, and the reader
+    // saw "the stream ended early" instead of the server's own reason.
+    const isEventStream = (response.headers.get("content-type") ?? "").includes(
+      "text/event-stream",
+    );
+    if (streaming && isEventStream) return printStream(response, { stdout, write, stderr });
 
     const json = (await response.json()) as JsonRpcResponse<Task>;
     if ("error" in json) {

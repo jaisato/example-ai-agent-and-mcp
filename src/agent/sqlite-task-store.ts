@@ -79,6 +79,7 @@ export class SqliteTaskStore implements TaskStore {
     delete: Statement<[string]>;
     count: Statement<[], { n: number }>;
     oldest: Statement<[], Row>;
+    active: Statement<[], Row>;
   };
 
   constructor(opts: SqliteTaskStoreOptions) {
@@ -106,7 +107,49 @@ export class SqliteTaskStore implements TaskStore {
       // Oldest first, and iterated rather than materialised: both sweeps stop
       // as soon as they have what they need.
       oldest: this.db.prepare("SELECT * FROM tasks ORDER BY seq"),
+      active: this.db.prepare("SELECT * FROM tasks WHERE state IN ('submitted', 'working')"),
     };
+
+    this.failOrphanedTasks();
+  }
+
+  /**
+   * Fails the tasks the previous process was running when it stopped.
+   *
+   * A crash or a `kill -9` leaves rows in `submitted` or `working` with no
+   * executor and no entry in the run registry, and nothing can ever move them
+   * again: `tasks/get` reports work in progress that is not in progress, and
+   * because an active task is protected from the retention sweep it says so
+   * for the whole grace period - for ever with A2A_ACTIVE_TASK_GRACE_MS=0,
+   * which is the documented way to ask that active tasks never be swept.
+   *
+   * Safe precisely because the store is per process: A2A_TASK_STORE is one
+   * file for one agent, so an active row found at open belonged to the
+   * instance this one replaces. Point two agents at the same file - which the
+   * class docblock already says not to do - and the one starting would fail
+   * the other's live tasks.
+   */
+  private failOrphanedTasks(): void {
+    for (const row of this.stmts.active.all()) {
+      const task = toTask(row);
+      task.status = {
+        state: "failed",
+        timestamp: nowIso(),
+        message: {
+          messageId: randomUUID(),
+          role: "agent",
+          parts: [
+            {
+              kind: "text",
+              text: "The agent stopped before this task finished; send the request again.",
+            },
+          ],
+          taskId: task.id,
+          contextId: task.contextId,
+        },
+      };
+      this.write(task);
+    }
   }
 
   create(opts: { contextId?: string; userMessage: Message; metadata?: TaskMetadata }): Task {

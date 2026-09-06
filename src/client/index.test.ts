@@ -576,4 +576,64 @@ describe("runClient --stream", () => {
     expect(await runClient(["--stream", "hi"], deps)).toBe(1);
     expect(err.join("\n")).toMatch(/HTTP 503/);
   });
+
+  /**
+   * A stream refused before the stream starts - a message over
+   * A2A_MAX_INPUT_CHARS, an unknown method - comes back as an HTTP 200
+   * JSON-RPC error on purpose: the failure is in the envelope, not in the
+   * transport. Handed to the SSE parser it yields no events, and the reader
+   * was told the stream ended early instead of why the server said no.
+   */
+  it("reads a JSON error returned instead of a stream", async () => {
+    const { fetchFn } = jsonInsteadOfStream({
+      jsonrpc: "2.0",
+      id: "1",
+      error: { code: -32602, message: "message is longer than the agent accepts" },
+    });
+    const { deps, err } = streamIo(fetchFn);
+
+    expect(await runClient(["--stream", "hi"], deps)).toBe(1);
+    expect(err.join("\n")).toMatch(/agent error: message is longer than the agent accepts/);
+    expect(err.join("\n")).not.toMatch(/stream/i);
+  });
+
+  /** The same answer shape, and this one is a perfectly good task. */
+  it("reads a JSON result returned instead of a stream", async () => {
+    const { fetchFn } = jsonInsteadOfStream({
+      jsonrpc: "2.0",
+      id: "1",
+      result: {
+        kind: "task",
+        id: "task-1",
+        contextId: "ctx-1",
+        status: { state: "completed", timestamp: "2024-01-01T00:00:00.000Z" },
+        history: [
+          { messageId: "u", role: "user", parts: [{ kind: "text", text: "hi" }] },
+          { messageId: "a", role: "agent", parts: [{ kind: "text", text: "the answer" }] },
+        ],
+        artifacts: [],
+      } satisfies Task,
+    });
+    const { deps, out } = streamIo(fetchFn);
+
+    expect(await runClient(["--stream", "hi"], deps)).toBe(0);
+    expect(out.join("\n")).toMatch(/the answer/);
+  });
+
+  /** A 200 whose body is JSON rather than the event stream that was asked for. */
+  function jsonInsteadOfStream(body: unknown) {
+    const card = { name: "Agent", description: "", version: "1.0.0", url: AGENT } as AgentCard;
+    const fetchFn = vi.fn(async (input: string | URL | Request) => {
+      const url = input instanceof URL ? input.href : typeof input === "string" ? input : input.url;
+      if (url.endsWith("/.well-known/agent.json")) {
+        return new Response(JSON.stringify(card), {
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify(body), {
+        headers: { "content-type": "application/json" },
+      });
+    });
+    return { fetchFn: fetchFn as unknown as typeof fetch };
+  }
 });
