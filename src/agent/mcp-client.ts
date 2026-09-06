@@ -3,6 +3,7 @@ import {
   StdioClientTransport,
   type StdioServerParameters,
 } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { ToolListChangedNotificationSchema } from "@modelcontextprotocol/sdk/types.js";
 import type { Logger } from "../shared/logger.js";
 
 export interface McpToolDescriptor {
@@ -241,6 +242,18 @@ export class McpToolClient implements ToolProvider {
     const client = this.createClient();
     client.onerror = (err) => this.logger.warn({ err }, "MCP connection error");
     client.onclose = () => this.onConnectionClosed(client);
+    // A server may add or remove tools while connected - that is what the
+    // notification is for - and the cache was only ever dropped when the
+    // connection was. Every turn after such a change offered the model the
+    // tools of a server that no longer has them: a call to one it dropped
+    // comes back an error, and one it added could not be reached for the life
+    // of the connection. Dropped rather than re-read, so the cost lands on the
+    // next turn that actually needs the list.
+    client.setNotificationHandler(ToolListChangedNotificationSchema, () => {
+      if (this.connection?.client !== client) return;
+      this.toolsCache = undefined;
+      this.logger.info("MCP server changed its tool list; it will be read again");
+    });
     await client.connect(transport);
 
     // stop() only closes what it can see. A reconnect timer that fired just
@@ -357,6 +370,25 @@ function describeBlocks(content: unknown): string {
       continue;
     }
 
+    // A resource link is a pointer, and the pointer is the whole content of
+    // the block: its uri and name are both required by the protocol. Rendered
+    // as a bare "[resource_link]" the model was told a resource exists and not
+    // which one, so it could neither name it to the user nor read it with the
+    // tool that takes a uri - the one thing a link is for.
+    if (type === "resource_link") {
+      const link = block as {
+        uri?: string;
+        name?: string;
+        description?: string;
+        mimeType?: string;
+      };
+      const head = `[resource_link ${link.name ?? "(unnamed)"} -> ${link.uri ?? "(no uri)"}${
+        link.mimeType ? ` (${link.mimeType})` : ""
+      }]`;
+      lines.push(link.description ? `${head}\n${link.description}` : head);
+      continue;
+    }
+
     const mime = (block as { mimeType?: string }).mimeType;
     lines.push(`[${type}${mime ? ` (${mime})` : ""}]`);
   }
@@ -383,6 +415,18 @@ export function collectText(content: unknown): string {
     .join("\n");
 }
 
+/**
+ * How much of one line is held before it is emitted anyway.
+ *
+ * A child that writes without ever sending a newline - a JSON blob on the wrong
+ * descriptor, a progress bar made of carriage returns, a stack trace built one
+ * write at a time - had every byte of it accumulate here, and the agent's
+ * memory grew with a stream it does not control. Cut instead, and nothing is
+ * lost: the line arrives in pieces, which costs exactly what the same bytes
+ * would have cost had the child put newlines in them.
+ */
+const MAX_LINE_LENGTH = 8 * 1024;
+
 /** Re-emits a byte stream as complete, non-empty lines (the last partial line on end). */
 export function forwardLines(stream: NodeJS.EventEmitter, onLine: (line: string) => void): void {
   let pending = "";
@@ -394,6 +438,11 @@ export function forwardLines(stream: NodeJS.EventEmitter, onLine: (line: string)
       pending = pending.slice(newline + 1);
       if (line) onLine(line);
       newline = pending.indexOf("\n");
+    }
+    while (pending.length >= MAX_LINE_LENGTH) {
+      const line = pending.slice(0, MAX_LINE_LENGTH).trimEnd();
+      pending = pending.slice(MAX_LINE_LENGTH);
+      if (line) onLine(line);
     }
   });
   stream.on("end", () => {

@@ -68,6 +68,42 @@ describe("describeResult", () => {
     expect(out).toBe("[image (image/png)]");
   });
 
+  /**
+   * A resource link is a pointer, and both halves of it are required by the
+   * protocol. Named "[resource_link]" and nothing else, the model was told a
+   * resource exists and not which one: it could neither say so to the user nor
+   * read it with the tool that takes a uri.
+   */
+  it("carries the name and uri of a resource link", () => {
+    expect(
+      describeResult({
+        content: [
+          {
+            type: "resource_link",
+            uri: "kb://notes/7",
+            name: "Deploy runbook",
+            mimeType: "text/markdown",
+          },
+        ],
+      }),
+    ).toBe("[resource_link Deploy runbook -> kb://notes/7 (text/markdown)]");
+  });
+
+  it("adds the description of a resource link when it has one", () => {
+    expect(
+      describeResult({
+        content: [
+          {
+            type: "resource_link",
+            uri: "kb://notes/7",
+            name: "Deploy runbook",
+            description: "How the agent is released",
+          },
+        ],
+      }),
+    ).toBe("[resource_link Deploy runbook -> kb://notes/7]\nHow the agent is released");
+  });
+
   it("keeps text blocks exactly as they were", () => {
     expect(describeResult({ content: [{ type: "text", text: "plain" }] })).toBe("plain");
     expect(describeResult({ content: [] })).toBe("");
@@ -140,6 +176,28 @@ describe("forwardLines", () => {
 
     expect(lines).toEqual(["first", "second", "third"]);
   });
+
+  /**
+   * A child that never writes a newline - a JSON blob on the wrong descriptor,
+   * a progress bar made of carriage returns - had every byte of it held here,
+   * and the agent's memory grew with a stream it does not control.
+   */
+  it("cuts a line that never ends rather than buffering it without limit", async () => {
+    const stream = new PassThrough();
+    const lines: string[] = [];
+    forwardLines(stream, (line) => lines.push(line));
+    const ended = new Promise<void>((resolve) => stream.on("end", resolve));
+
+    // Three chunks of six kilobytes, and not one newline among them.
+    for (let i = 0; i < 3; i++) stream.write("x".repeat(6 * 1024));
+    stream.end();
+    await ended;
+
+    // Nothing is lost: 18 KB arrive as two full lines and the remainder.
+    expect(lines).toHaveLength(3);
+    expect(lines.every((line) => line.length <= 8 * 1024)).toBe(true);
+    expect(lines.join("").length).toBe(18 * 1024);
+  });
 });
 
 type MockLogger = Logger & {
@@ -169,9 +227,13 @@ interface FakeClient {
   listTools: ReturnType<typeof vi.fn>;
   callTool: ReturnType<typeof vi.fn>;
   close: ReturnType<typeof vi.fn>;
+  setNotificationHandler: ReturnType<typeof vi.fn>;
+  /** Fires the handler the client registered for `notifications/tools/list_changed`. */
+  notifyToolsChanged: () => void;
 }
 
 function fakeClient(overrides: Partial<FakeClient> = {}): FakeClient {
+  const handlers = new Map<string, () => void>();
   return {
     connect: vi.fn().mockResolvedValue(undefined),
     listTools: vi.fn().mockResolvedValue({
@@ -179,8 +241,20 @@ function fakeClient(overrides: Partial<FakeClient> = {}): FakeClient {
     }),
     callTool: vi.fn().mockResolvedValue({ content: [{ type: "text", text: "hit" }] }),
     close: vi.fn().mockResolvedValue(undefined),
+    // The SDK keys handlers by the `method` its schema pins; the fake does the
+    // same so a test fires the one the client actually registered.
+    setNotificationHandler: vi.fn((schema: unknown, handler: () => void) => {
+      handlers.set(methodOf(schema), handler);
+    }),
+    notifyToolsChanged: () => handlers.get("notifications/tools/list_changed")?.(),
     ...overrides,
   };
+}
+
+/** The literal `method` a notification schema accepts. */
+function methodOf(schema: unknown): string {
+  const shape = (schema as { shape?: { method?: { value?: unknown } } }).shape;
+  return typeof shape?.method?.value === "string" ? shape.method.value : "";
 }
 
 function fakeTransport(stderr: PassThrough | null = null, pid: number | null = 4242) {
@@ -266,6 +340,51 @@ describe("McpToolClient", () => {
 
     expect(tools.map((t) => t.name)).toEqual(["one", "two", "three"]);
     expect(client.listTools).toHaveBeenNthCalledWith(2, { cursor: "page-2" }, expect.anything());
+  });
+
+  /**
+   * A server may add or remove tools while connected, and the cache was only
+   * dropped when the connection was. Every turn after such a change offered
+   * the model the tools of a server that no longer has them.
+   */
+  it("reads the tool list again after the server says it changed", async () => {
+    const client = fakeClient({
+      listTools: vi
+        .fn()
+        .mockResolvedValueOnce({ tools: [{ name: "one" }] })
+        .mockResolvedValueOnce({ tools: [{ name: "one" }, { name: "two" }] }),
+    });
+    const { mcp, logger } = makeMcp({ clients: [client] });
+
+    await mcp.start();
+    expect((await mcp.listTools()).map((t) => t.name)).toEqual(["one"]);
+
+    client.notifyToolsChanged();
+
+    expect((await mcp.listTools()).map((t) => t.name)).toEqual(["one", "two"]);
+    expect(client.listTools).toHaveBeenCalledTimes(2);
+    expect(logger.info).toHaveBeenCalledWith(
+      "MCP server changed its tool list; it will be read again",
+    );
+  });
+
+  /** A notification from a connection already replaced says nothing about this one. */
+  it("ignores a tool-list notification from a connection it has moved on from", async () => {
+    const first = fakeClient();
+    const second = fakeClient();
+    const { mcp } = makeMcp({ clients: [first, second], reconnect: { baseDelayMs: 1 } });
+
+    await mcp.start();
+    await mcp.listTools();
+    first.onclose?.();
+    await vi.waitFor(() => expect(mcp.isHealthy()).toBe(true));
+    await mcp.listTools();
+    const readsSoFar = second.listTools.mock.calls.length;
+
+    first.notifyToolsChanged();
+    await mcp.listTools();
+
+    expect(second.listTools).toHaveBeenCalledTimes(readsSoFar);
   });
 
   it("stops rather than spinning on a server whose cursor never advances", async () => {
