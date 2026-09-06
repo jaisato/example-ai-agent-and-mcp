@@ -9,7 +9,12 @@ import {
   type ExecutorEvent,
   type ExecutorOptions,
 } from "./executor.js";
-import type { McpToolClient, McpToolDescriptor } from "./mcp-client.js";
+import {
+  McpToolFailed,
+  McpUnavailableError,
+  type McpToolClient,
+  type McpToolDescriptor,
+} from "./mcp-client.js";
 import type { Logger } from "../shared/logger.js";
 
 type MockLogger = Logger & {
@@ -225,50 +230,90 @@ describe("AgentExecutor.run", () => {
     expect(optionsOfCall(create, 0).signal).toBeInstanceOf(AbortSignal);
   });
 
-  it("captures tool errors as is_error results instead of throwing", async () => {
-    const create = vi
+  /** A model that calls a tool once, then answers. */
+  function toolThenAnswer(text = "recovered") {
+    return vi
       .fn()
       .mockResolvedValueOnce({
         stop_reason: "tool_use",
         content: [{ type: "tool_use", id: "t1", name: "kb_search", input: {} }],
       })
-      .mockResolvedValueOnce({
-        stop_reason: "end_turn",
-        content: [{ type: "text", text: "recovered" }],
-      });
+      .mockResolvedValueOnce({ stop_reason: "end_turn", content: [{ type: "text", text }] });
+  }
+
+  it("reports a failed tool call as a structured error, not as a thrown one", async () => {
+    const create = toolThenAnswer();
     const mcp = fakeMcp({
-      callTool: vi.fn().mockRejectedValue(new Error("boom")),
+      callTool: vi.fn().mockRejectedValue(new McpToolFailed("kb_search", "note is too large")),
     });
 
     const result = await buildExecutor(create, mcp).run("q");
 
     expect(result.text).toBe("recovered");
-    expect(result.toolCalls[0]?.output).toContain("boom");
+    const call = result.toolCalls[0];
+    expect(call?.error).toEqual({
+      code: "internal",
+      message: "note is too large",
+      retryable: false,
+    });
+    // What the model was shown is the same object, serialised.
+    expect(JSON.parse(call?.output ?? "")).toEqual(call?.error);
     const toolResult = findToolResult(paramsOfCall(create, 1).messages);
     expect(toolResult.is_error).toBe(true);
   });
 
-  it("never sends an empty tool_result when the tool error has no message", async () => {
+  it("keeps an unrecognised failure out of the model's context", async () => {
+    // Whatever an arbitrary upstream error carries - a path, a stack frame -
+    // must not reach the model. The classification does; the message does not.
+    const create = toolThenAnswer("ok");
+    const mcp = fakeMcp({
+      callTool: vi.fn().mockRejectedValue(new Error("ENOENT /srv/secret/kb.json")),
+    });
+
+    const result = await buildExecutor(create, mcp).run("q");
+
+    expect(result.toolCalls[0]?.error?.code).toBe("internal");
+    expect(JSON.stringify(result.toolCalls)).not.toContain("/srv/secret");
+  });
+
+  it("tells the model a tool server is unavailable rather than that the call was wrong", async () => {
+    const create = toolThenAnswer("ok");
+    const mcp = fakeMcp({ callTool: vi.fn().mockRejectedValue(new McpUnavailableError()) });
+
+    const result = await buildExecutor(create, mcp).run("q");
+
+    expect(result.toolCalls[0]?.error).toEqual({
+      code: "unavailable",
+      message: "the tool server is not connected",
+      retryable: false,
+    });
+  });
+
+  it("never sends an empty tool_result", async () => {
     // The API rejects `content: ""`, so an Error with an empty message used to
     // turn one failed tool call into a failed request.
-    const create = vi
-      .fn()
-      .mockResolvedValueOnce({
-        stop_reason: "tool_use",
-        content: [{ type: "tool_use", id: "t1", name: "kb_search", input: {} }],
-      })
-      .mockResolvedValueOnce({
-        stop_reason: "end_turn",
-        content: [{ type: "text", text: "ok" }],
-      });
+    const create = toolThenAnswer("ok");
     const mcp = fakeMcp({ callTool: vi.fn().mockRejectedValue(new Error("")) });
 
     const result = await buildExecutor(create, mcp).run("q");
 
     const toolResult = findToolResult(paramsOfCall(create, 1).messages);
-    expect(toolResult.content).toBe("tool call failed");
+    expect(toolResult.content).toBeTruthy();
     expect(toolResult.is_error).toBe(true);
-    expect(result.toolCalls[0]?.output).toBe("tool call failed");
+    expect(result.toolCalls[0]?.output).toBe(toolResult.content);
+  });
+
+  it("logs the real error even though the model does not see it", async () => {
+    const logger = makeLogger();
+    const mcp = fakeMcp({
+      callTool: vi.fn().mockRejectedValue(new Error("ENOENT /srv/secret/kb.json")),
+    });
+
+    await buildExecutor(toolThenAnswer("ok"), mcp, {}, logger).run("q");
+
+    const logged = logger.warn.mock.calls.find((c) => c[1] === "MCP tool call failed");
+    expect((logged?.[0] as { err: Error; code: string }).err.message).toContain("/srv/secret");
+    expect((logged?.[0] as { code: string }).code).toBe("internal");
   });
 
   it("forces a final answer (no tools) when the tool-use budget is exhausted", async () => {

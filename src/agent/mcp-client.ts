@@ -19,6 +19,22 @@ export class McpUnavailableError extends Error {
   }
 }
 
+/**
+ * The tool ran and reported a failure of its own (`isError: true`), as opposed
+ * to the protocol rejecting the call or the server being gone. Its own message
+ * is the useful part - "note is too large", "knowledge base is full" - so it is
+ * kept apart from transport failures rather than flattened into one Error.
+ */
+export class McpToolFailed extends Error {
+  constructor(
+    readonly tool: string,
+    detail: string,
+  ) {
+    super(detail || "the tool reported an error");
+    this.name = "McpToolFailed";
+  }
+}
+
 export interface McpCallOptions {
   /** Cancels the request; the executor threads its run deadline through here. */
   signal?: AbortSignal;
@@ -118,10 +134,7 @@ export class McpToolClient {
     const result = await this.expectConnected().callTool({ name, arguments: args }, undefined, {
       signal: options.signal,
     });
-    if (result.isError) {
-      const text = collectText(result.content);
-      throw new Error(`MCP tool '${name}' failed: ${text || "unknown error"}`);
-    }
+    if (result.isError) throw new McpToolFailed(name, collectText(result.content));
     return collectText(result.content) || "(empty tool response)";
   }
 

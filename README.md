@@ -121,6 +121,7 @@ src/
 │   ├── sqlite-task-store.ts # the same contract, in one SQLite file (opt-in)
 │   ├── stream.ts       # SSE writer + A2A status/artifact event builders
 │   ├── history.ts      # prior turns of a contextId, bounded, for the model
+│   ├── tool-error.ts   # classifies a failed tool call for the model
 │   ├── runs.ts         # in-flight runs, one AbortController per task
 │   └── shutdown.ts     # idempotent, bounded graceful shutdown
 ├── client/             # CLI A2A client (Agent Card, send, --stream, --cancel)

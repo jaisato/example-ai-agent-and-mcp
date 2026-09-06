@@ -7,6 +7,7 @@ import {
   collectText,
   forwardLines,
   McpToolClient,
+  McpToolFailed,
   McpUnavailableError,
 } from "./mcp-client.js";
 import type { Logger } from "../shared/logger.js";
@@ -195,7 +196,21 @@ describe("McpToolClient", () => {
 
     expect(await mcp.callTool("kb_search", { query: "x" })).toBe("hit");
     expect(await mcp.callTool("kb_search", {})).toBe("(empty tool response)");
-    await expect(mcp.callTool("kb_add", {})).rejects.toThrow(/kb_add' failed: bad input/);
+    // A tool that ran and failed is its own error type, carrying the tool's
+    // own words: `tool-error.ts` classifies it apart from a transport failure.
+    const failure: unknown = await mcp.callTool("kb_add", {}).catch((e: unknown) => e);
+    expect(failure).toBeInstanceOf(McpToolFailed);
+    expect((failure as McpToolFailed).tool).toBe("kb_add");
+    expect((failure as Error).message).toBe("bad input");
+  });
+
+  it("names a tool failure with no text at all", async () => {
+    const client = fakeClient({
+      callTool: vi.fn().mockResolvedValue({ isError: true, content: [] }),
+    });
+    const { mcp } = makeMcp({ clients: [client] });
+    await mcp.start();
+    await expect(mcp.callTool("kb_add", {})).rejects.toThrow(/reported an error/);
   });
 
   it("threads the caller's signal through to the SDK request", async () => {

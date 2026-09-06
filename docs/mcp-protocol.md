@@ -62,6 +62,36 @@ A tool that throws — a store cap, an unwritable file — comes back to the cal
 as a result with `isError: true`, which the agent hands to the model as a
 `tool_result` error rather than failing the task.
 
+## Tool errors, as the model sees them
+
+A failed call never hands the model a raw error message. `tool-error.ts`
+classifies the failure and the `tool_result` carries this object instead:
+
+```json
+{ "code": "unavailable", "message": "the tool server is not connected", "retryable": false }
+```
+
+| `code`              | Comes from                                           | The model should                 |
+| ------------------- | ---------------------------------------------------- | -------------------------------- |
+| `invalid_arguments` | MCP `-32602` / `-32600` / `-32601`                   | fix the arguments and call again |
+| `unavailable`       | `McpUnavailableError`, MCP `ConnectionClosed`        | stop calling tools this turn     |
+| `timeout`           | an `AbortError`/`TimeoutError`, MCP `RequestTimeout` | retry at most once               |
+| `internal`          | a tool that ran and failed, or anything unrecognised | not repeat the identical call    |
+
+The system prompt spells out the same table, so the model acts on the code
+rather than guessing from prose. Two rules about `message`:
+
+- it is **sanitised** — absolute paths become `<path>`, newlines collapse, and
+  it is capped at 300 characters;
+- for a failure this agent does not recognise there is **no message at all**,
+  only the generic one. An arbitrary upstream error is exactly the one most
+  likely to carry a path, a stack frame or a third-party server's internals,
+  and anything in a `tool_result` reaches the model's context and can reach its
+  answer. The original is logged in full.
+
+The same object is kept in the task artifact's `toolCalls` record, so a caller
+reading a finished task later sees why a call failed, not just that it did.
+
 The agent fetches the descriptors, maps them onto Anthropic's `Tool` shape,
 and passes them on every `messages.create` call.
 

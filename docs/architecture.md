@@ -107,11 +107,13 @@ for a second deployment.
 
 ## Failure modes
 
-- **Tool error.** The MCP `callTool` rejects → the executor returns a
-  `tool_result` with `is_error: true` (never empty: an error without a message
-  becomes `"tool call failed"`). Claude sees the error and can retry or
-  apologise. The task still completes successfully (the _agent_ didn't fail,
-  only one tool call did).
+- **Tool error.** The MCP `callTool` rejects → the executor classifies the
+  failure (`tool-error.ts`) and returns a `tool_result` with `is_error: true`
+  carrying `{code, message, retryable}` — never the raw message, which could be
+  a path or a stack frame. Claude acts on the code: fix the arguments, retry
+  once, or stop calling tools. The task still completes successfully (the
+  _agent_ didn't fail, only one tool call did), and the artifact keeps the
+  structured error.
 - **Tool-use loop runaway.** Capped at `A2A_MAX_TOOL_TURNS` (default 6). When
   the cap is reached the executor makes one more call with
   `tool_choice: "none"`, so Claude must answer with what it has; the task

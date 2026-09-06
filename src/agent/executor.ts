@@ -12,6 +12,7 @@ import type {
 } from "@anthropic-ai/sdk/resources/messages.mjs";
 import type { Logger } from "../shared/logger.js";
 import type { McpToolClient } from "./mcp-client.js";
+import { toToolError, type ToolError } from "./tool-error.js";
 
 const SYSTEM_PROMPT = `You are the Knowledge Agent, an A2A-compatible agent.
 You help users find, summarise, and curate notes that live in an MCP-hosted
@@ -23,7 +24,19 @@ Rules:
   returns nothing relevant.
 - Cite the note titles you used in your final answer.
 - When the user asks you to remember something, call kb_add.
-- Keep replies concise and in the user's language.`;
+- Keep replies concise and in the user's language.
+
+When a tool call fails you get a JSON object in place of its output:
+{"code": ..., "message": ..., "retryable": ...}. Act on the code:
+- invalid_arguments: the call was malformed. Correct the arguments and call
+  again; the same arguments will fail the same way.
+- unavailable: the tool server is unreachable. Do not call any tool again in
+  this turn; answer from what you already know and say the knowledge base
+  could not be reached.
+- timeout: the call ran too long. Retry it at most once.
+- internal: the tool ran and failed. Do not repeat the identical call; try a
+  different approach or explain that the operation did not succeed.
+Never quote the object to the user - explain in their own words what happened.`;
 
 /** Tool-use round trips before the executor forces a final answer. */
 export const DEFAULT_MAX_TOOL_TURNS = 6;
@@ -71,9 +84,19 @@ export interface ExecutorOptions {
   anthropic?: Anthropic;
 }
 
+/** One tool call as it happened, kept in the answer artifact. */
+export interface ToolCallRecord {
+  name: string;
+  input: unknown;
+  /** What the model was shown: the tool output, or the JSON of `error`. */
+  output: string;
+  /** Set when the call failed; the structured reason the model was given. */
+  error?: ToolError;
+}
+
 export interface ExecutorResult {
   text: string;
-  toolCalls: { name: string; input: unknown; output: string }[];
+  toolCalls: ToolCallRecord[];
   /** Why the model stopped on the call that produced `text`. */
   stopReason: StopReason | null;
   /** True when the model ran out of output tokens (or context), so `text` is partial. */
@@ -193,7 +216,7 @@ export class AgentExecutor {
       ...history.map((turn): MessageParam => ({ role: turn.role, content: turn.text })),
       { role: "user", content: userText },
     ];
-    const toolCalls: ExecutorResult["toolCalls"] = [];
+    const toolCalls: ToolCallRecord[] = [];
 
     for (let turn = 0; turn < this.maxToolTurns; turn++) {
       signal.throwIfAborted();
@@ -281,7 +304,7 @@ export class AgentExecutor {
 
   private async invoke(
     use: ToolUseBlock,
-    toolCalls: ExecutorResult["toolCalls"],
+    toolCalls: ToolCallRecord[],
     signal: AbortSignal,
     onEvent?: (event: ExecutorEvent) => void,
   ): Promise<ToolResultBlockParam> {
@@ -292,24 +315,34 @@ export class AgentExecutor {
     this.logger.debug({ tool: use.name, args }, "MCP tool arguments");
     onEvent?.({ type: "tool_call", name: use.name });
 
-    let output: string;
-    let isError = false;
+    let record: ToolCallRecord;
     try {
-      output = await this.mcp.callTool(use.name, args, { signal });
+      record = {
+        name: use.name,
+        input: args,
+        output: await this.mcp.callTool(use.name, args, { signal }),
+      };
     } catch (err) {
       // An aborted run is not a tool failure to report back to the model.
       if (signal.aborted) throw err;
-      // The API rejects an empty tool_result; make sure the model sees something.
-      output = errorMessage(err) || "tool call failed";
-      isError = true;
+      // The model gets a classification it can act on, not the raw message:
+      // whatever that carried - a path, a stack frame, a third-party server's
+      // internals - would end up in its context and possibly in its answer.
+      // The original stays here, in the log.
+      const error = toToolError(err);
+      this.logger.warn({ err, tool: use.name, code: error.code }, "MCP tool call failed");
+      record = { name: use.name, input: args, output: JSON.stringify(error), error };
     }
-    toolCalls.push({ name: use.name, input: args, output });
+    toolCalls.push(record);
+    const isError = record.error !== undefined;
     onEvent?.({ type: "tool_result", name: use.name, isError });
-    return { type: "tool_result", tool_use_id: use.id, content: output, is_error: isError };
+    // The API rejects an empty tool_result, and `output` is never empty: a
+    // successful call falls back to a placeholder, a failed one to the JSON.
+    return { type: "tool_result", tool_use_id: use.id, content: record.output, is_error: isError };
   }
 
   /** Turns the final model response into the result, handling every stop reason. */
-  private finish(response: ModelMessage, toolCalls: ExecutorResult["toolCalls"]): ExecutorResult {
+  private finish(response: ModelMessage, toolCalls: ToolCallRecord[]): ExecutorResult {
     const text = extractText(response.content);
     const stopReason = response.stop_reason;
     switch (stopReason) {
@@ -377,9 +410,4 @@ function asArgs(input: unknown): Record<string, unknown> {
   return typeof input === "object" && input !== null && !Array.isArray(input)
     ? (input as Record<string, unknown>)
     : {};
-}
-
-function errorMessage(err: unknown): string {
-  if (err instanceof Error) return err.message;
-  return typeof err === "string" ? err : "";
 }

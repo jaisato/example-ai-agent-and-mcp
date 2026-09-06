@@ -223,6 +223,38 @@ describe("JSON-RPC dispatch", () => {
     expect(data.data).toEqual({ toolCalls: [], stopReason: "max_tokens", truncated: true });
   });
 
+  it("keeps the structured tool error in the answer artifact", async () => {
+    // The artifact is the audit trail of a task: a caller reading it later must
+    // see why a tool call failed, in the same shape the model was given.
+    const { app } = makeApp({
+      run: async () =>
+        answer("I could not reach the knowledge base.", {
+          toolCalls: [
+            {
+              name: "kb_search",
+              input: { query: "a2a" },
+              output: '{"code":"unavailable"}',
+              error: {
+                code: "unavailable",
+                message: "the tool server is not connected",
+                retryable: false,
+              },
+            },
+          ],
+        }),
+    });
+    const res = await request(app).post("/").send(sendMessage());
+
+    const data = res.body.result.artifacts[0].parts.find(
+      (p: { kind: string }) => p.kind === "data",
+    );
+    expect(data.data.toolCalls[0].error).toEqual({
+      code: "unavailable",
+      message: "the tool server is not connected",
+      retryable: false,
+    });
+  });
+
   it("returns -32602 for a non-user message", async () => {
     const { app } = makeApp();
     const res = await request(app).post("/").send(sendMessage("hi", "agent"));
