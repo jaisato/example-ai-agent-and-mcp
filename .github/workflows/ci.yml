@@ -95,3 +95,31 @@ jobs:
       - name: Container logs
         if: always()
         run: docker logs agent || true
+
+      # The SQLite task store is a native module (better-sqlite3), loaded only
+      # when it is asked for, in an image built with `npm ci --ignore-scripts`
+      # and then pruned. Whether its musl prebuild survives all that is a
+      # question worth answering here rather than in a deployment: booting the
+      # image with the store selected loads it, and /readyz answering 200 says
+      # it loaded.
+      - name: Smoke-test the runtime image with the SQLite task store
+        run: |
+          docker run --detach --init --name agent-sqlite --publish 4001:4000 \
+            --env ANTHROPIC_API_KEY=ci-placeholder \
+            --env A2A_TASK_STORE=sqlite \
+            --env A2A_TASK_STORE_PATH=/tmp/tasks.sqlite \
+            example-ai-agent-a2a-mcp:ci
+          for _ in $(seq 1 30); do
+            if curl --fail --silent --show-error http://localhost:4001/readyz; then
+              echo
+              echo "agent is ready on the sqlite store"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "agent did not become ready with A2A_TASK_STORE=sqlite" >&2
+          exit 1
+
+      - name: Container logs (sqlite)
+        if: always()
+        run: docker logs agent-sqlite || true

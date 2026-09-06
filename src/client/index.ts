@@ -115,6 +115,13 @@ export async function runClient(rawArgs: string[], io: Partial<ClientIo> = {}): 
   }
 
   const timeoutMs = numberEnv(env.A2A_CLIENT_TIMEOUT_MS, 30000);
+  // A stream lives as long as the run behind it, and a run may legitimately
+  // take minutes: the agent's own executor deadline defaults to 300 s. The
+  // request timeout was being applied to the whole response body, so a
+  // perfectly healthy stream was cut off at 30 s and the answer thrown away.
+  // This budget outlives the agent's deadline on purpose - better to be told
+  // the run timed out than to hang up on it and never know.
+  const streamTimeoutMs = numberEnv(env.A2A_CLIENT_STREAM_TIMEOUT_MS, 330_000);
 
   try {
     const card = await fetchAgentCard(fetchFn, args.agent, timeoutMs);
@@ -156,7 +163,7 @@ export async function runClient(rawArgs: string[], io: Partial<ClientIo> = {}): 
       method: "POST",
       headers,
       body: JSON.stringify(rpc),
-      signal: AbortSignal.timeout(timeoutMs),
+      signal: AbortSignal.timeout(streaming ? streamTimeoutMs : timeoutMs),
     });
     if (!response.ok) {
       stderr(`agent returned HTTP ${response.status}`);
@@ -203,6 +210,7 @@ async function printStream(
   let finalText: string | undefined;
   let statusText: string | undefined;
   let truncated = false;
+  let reachedFinal = false;
 
   for await (const payload of parseSseEvents(response.body)) {
     let envelope: JsonRpcResponse<StreamResult>;
@@ -224,8 +232,10 @@ async function printStream(
       taskId = event.taskId;
       state = event.status.state;
       const text = textOf(event.status.message);
-      if (event.final) statusText = text;
-      else if (text) io.stderr(`[${text}]`);
+      if (event.final) {
+        reachedFinal = true;
+        statusText = text;
+      } else if (text) io.stderr(`[${text}]`);
     } else {
       const text = artifactText(event.artifact);
       if (event.lastChunk) {
@@ -252,6 +262,18 @@ async function printStream(
   io.stderr(
     `\n[task ${taskId ?? "?"} state=${state ?? "unknown"}${truncated ? " truncated" : ""}]`,
   );
+
+  if (!reachedFinal) {
+    // The stream ended without the event that marks the task terminal: the
+    // connection dropped, the agent died, a proxy timed out. Exiting 0 said
+    // "done" for an answer that is anybody's guess, and a script checking the
+    // exit code could not tell the two apart.
+    io.stderr(
+      "the stream ended before the task reached a final state; the answer may be incomplete",
+    );
+    return 1;
+  }
+
   return 0;
 }
 

@@ -138,20 +138,30 @@ export class McpToolPool implements ToolProvider {
   }
 
   async start(): Promise<void> {
-    const started: ToolProvider[] = [];
-    try {
-      await Promise.all(
-        [...this.clients].map(async ([name, client]) => {
-          await client.start();
-          started.push(client);
-          this.logger.debug({ mcpServer: name }, "MCP server started");
-        }),
-      );
-    } catch (err) {
-      // Leave no child behind when the pool as a whole could not come up.
-      await Promise.all(started.map((client) => client.stop().catch(() => undefined)));
-      throw err;
-    }
+    // allSettled, not all. `all` rejects the moment one start fails, while the
+    // others are still connecting: a child that comes up after that rejection
+    // used to add itself to a list the cleanup had already walked, so the one
+    // child left running was precisely the one the cleanup exists to kill.
+    // Waiting for every start to settle means the list is complete when it is
+    // read.
+    const results = await Promise.allSettled(
+      [...this.clients].map(async ([name, client]) => {
+        await client.start();
+        this.logger.debug({ mcpServer: name }, "MCP server started");
+        return client;
+      }),
+    );
+
+    const failed = results.find((result) => result.status === "rejected");
+    if (!failed) return;
+
+    // Leave no child behind when the pool as a whole could not come up.
+    const started = results.flatMap((result) =>
+      result.status === "fulfilled" ? [result.value] : [],
+    );
+    await Promise.all(started.map((client) => client.stop().catch(() => undefined)));
+
+    throw failed.reason;
   }
 
   /** Ready only when every server is: a missing server is missing tools. */

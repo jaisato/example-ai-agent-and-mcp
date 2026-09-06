@@ -78,11 +78,12 @@ export function createKbServer(kb: KnowledgeBase): McpServer {
     {
       title: "Add a note",
       description: "Add a new note to the knowledge base.",
-      // The schema is the first line of defence for size; the store enforces
-      // its own configurable caps behind it.
+      // The schema is the first line of defence for size, and it is built
+      // from the cap the store was configured with, not from the default:
+      // otherwise MCP_KB_MAX_NOTE_CHARS only ever moved the second line.
       inputSchema: {
         title: z.string().min(1).max(200),
-        body: z.string().min(1).max(DEFAULT_MAX_NOTE_CHARS),
+        body: z.string().min(1).max(kb.maxNoteChars),
         tags: z.array(z.string().min(1).max(50)).max(20).optional(),
       },
       annotations: { readOnlyHint: false, idempotentHint: false },
@@ -135,7 +136,7 @@ export function createKbServer(kb: KnowledgeBase): McpServer {
       inputSchema: {
         id: noteId,
         title: z.string().min(1).max(200).optional(),
-        body: z.string().min(1).max(DEFAULT_MAX_NOTE_CHARS).optional(),
+        body: z.string().min(1).max(kb.maxNoteChars).optional(),
         tags: z.array(z.string().min(1).max(50)).max(20).optional(),
       },
       annotations: { readOnlyHint: false, idempotentHint: true },

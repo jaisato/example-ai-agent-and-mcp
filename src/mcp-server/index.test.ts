@@ -6,7 +6,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { createKbServer, main, noteUri } from "./index.js";
-import { KnowledgeBase } from "./store.js";
+import { DEFAULT_MAX_NOTE_CHARS, KnowledgeBase } from "./store.js";
 import { collectText } from "../agent/mcp-client.js";
 
 let dir: string;
@@ -183,8 +183,29 @@ describe("kb_get, kb_update and kb_delete", () => {
     const res = await callText(client, "kb_update", { id: note.id, body: "x".repeat(100) });
 
     expect(res.isError).toBe(true);
-    expect(res.text).toMatch(/too large/);
+    // The schema now carries the store's own cap, so the caller is told which
+    // field is too long and by how much, rather than being handed a store
+    // failure after the call was already accepted.
+    expect(res.text).toMatch(/at most 50 character/);
     expect(kb.get(note.id)?.body).toBe("body");
+  });
+
+  it("builds the tool schemas from the configured cap, not from the default", async () => {
+    // With the compile-time default baked into the schema, raising the limit
+    // did nothing at all: the schema refused first and the setting only ever
+    // moved the second line of defence.
+    const generous = await KnowledgeBase.open(undefined, {
+      maxNoteChars: DEFAULT_MAX_NOTE_CHARS + 1000,
+    });
+    const client = await connect(createKbServer(generous));
+
+    const res = await callText(client, "kb_add", {
+      title: "big",
+      body: "x".repeat(DEFAULT_MAX_NOTE_CHARS + 500),
+    });
+
+    expect(res.isError).toBeFalsy();
+    expect(generous.list().length).toBeGreaterThan(0);
   });
 
   it("deletes a note and stops listing it", async () => {

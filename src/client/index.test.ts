@@ -509,6 +509,37 @@ describe("runClient --stream", () => {
     expect(err.at(-1)).toMatch(/state=failed/);
   });
 
+  it("exits 1 when the stream ends before the task is terminal", async () => {
+    // A dropped connection, an agent that died, a proxy that gave up: the
+    // answer is anybody's guess. Exiting 0 said "done", and a script checking
+    // the exit code could not tell a truncated run from a finished one.
+    const { fetchFn } = streamingFetch(sseBody(ok(task), ok(chunkEvent("half an ans", false))));
+    const { deps, err, chunks } = streamIo(fetchFn);
+
+    expect(await runClient(["--stream", "hi"], deps)).toBe(1);
+    expect(chunks.join("")).toBe("half an ans\n");
+    expect(err.at(-1)).toMatch(/ended before the task reached a final state/);
+  });
+
+  it("gives a stream a budget of its own, not the request timeout", async () => {
+    // A run may legitimately take minutes - the agent's executor deadline
+    // defaults to 300 s - and the request timeout was being applied to the
+    // whole response body, cutting healthy streams off at 30 s.
+    const { fetchFn, calls } = streamingFetch(
+      sseBody(ok(task), ok(chunkEvent("hi", false)), ok(statusEvent("completed", true))),
+    );
+    const { deps } = streamIo(fetchFn);
+
+    expect(await runClient(["--stream", "hi"], deps)).toBe(0);
+
+    const cardSignal = calls[0]?.init?.signal;
+    const streamSignal = calls[1]?.init?.signal;
+    expect(cardSignal).toBeInstanceOf(AbortSignal);
+    expect(streamSignal).toBeInstanceOf(AbortSignal);
+    // Not the same budget: the card is a request, the stream is a run.
+    expect(streamSignal).not.toBe(cardSignal);
+  });
+
   it("shows interim progress on stderr, leaving stdout to the answer", async () => {
     const { fetchFn } = streamingFetch(
       sseBody(

@@ -241,6 +241,39 @@ describe("McpToolPool", () => {
     await expect(pool.start()).rejects.toThrow("ENOENT");
     expect(kb.stop).toHaveBeenCalledOnce();
   });
+
+  it("leaves no child behind when the slow one comes up after the failure", async () => {
+    // The case the cleanup exists for and used to miss. Promise.all rejected
+    // on the first failure while the others were still connecting, so a child
+    // that came up afterwards added itself to a list already walked - and
+    // stayed running.
+    let letSlowFinish: (() => void) | undefined;
+    const slow = fakeServer(["slow_search"], {
+      start: vi.fn(
+        () =>
+          new Promise<void>((resolve) => {
+            letSlowFinish = resolve;
+          }),
+      ),
+    });
+    const broken = fakeServer(["x"], {
+      start: vi.fn(() => Promise.reject(new Error("ENOENT"))),
+    });
+    const { pool } = makePool({ slow, broken });
+
+    const starting = pool.start();
+    const rejection = expect(starting).rejects.toThrow("ENOENT");
+
+    // The broken server has already failed; the slow one only comes up now,
+    // which is exactly when the old cleanup had finished walking its list.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    letSlowFinish?.();
+
+    await rejection;
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(slow.stop).toHaveBeenCalledOnce();
+  });
 });
 
 describe("qualify", () => {

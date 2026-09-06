@@ -72,7 +72,14 @@ export class KnowledgeBase {
   private notes: Note[] = [];
   private readonly path?: string;
   private readonly maxNotes: number;
-  private readonly maxNoteChars: number;
+  /**
+   * Characters one note may hold, as this instance was configured. Public so
+   * the tool schemas can be built from the same number the store enforces:
+   * with the compile-time default baked into them, raising the limit did
+   * nothing (the schema refused first) and lowering it turned a clean
+   * validation error into a store failure.
+   */
+  readonly maxNoteChars: number;
   /** Serializes adds so concurrent writers see, and persist, each other's notes. */
   private writeChain: Promise<void> = Promise.resolve();
 
