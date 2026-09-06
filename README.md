@@ -43,6 +43,9 @@ npm run client -- "List the notes you have."
 
 # ...or watch the answer being written, token by token
 npm run client -- --stream "Summarise every note you have."
+
+# stop a task that is still running (from a third shell)
+npm run client -- --cancel <taskId>
 ```
 
 End-to-end demo (boots, queries, tears down):
@@ -118,7 +121,7 @@ src/
 │   ├── stream.ts       # SSE writer + A2A status/artifact event builders
 │   ├── runs.ts         # in-flight runs, one AbortController per task
 │   └── shutdown.ts     # idempotent, bounded graceful shutdown
-├── client/             # CLI A2A client (Agent Card, message/send, --stream)
+├── client/             # CLI A2A client (Agent Card, send, --stream, --cancel)
 │   └── index.ts
 └── **/*.test.ts        # vitest suites next to the code they cover
 docs/

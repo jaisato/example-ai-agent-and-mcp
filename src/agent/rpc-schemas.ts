@@ -53,6 +53,9 @@ export const tasksGetParamsSchema = z.object({
   }),
 });
 
+/** `tasks/cancel` names a task the same way `tasks/get` does. */
+export const tasksCancelParamsSchema = tasksGetParamsSchema;
+
 export type MessageSendParamsInput = z.infer<typeof messageSendParamsSchema>;
 export type TasksGetParamsInput = z.infer<typeof tasksGetParamsSchema>;
 

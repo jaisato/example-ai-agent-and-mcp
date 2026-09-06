@@ -131,6 +131,10 @@ for a second deployment.
   backoff. The child's stderr is logged line by line at `warn`.
 - **LLM error.** Bubbles up; `server.ts` transitions the task to `failed`
   with a generic status message; the real error is logged, never echoed.
+- **Caller cancels.** `tasks/cancel` records `canceled` in the store and then
+  aborts the run through the `RunRegistry`. The in-flight request observes the
+  abort and returns the task as stored - the two writers converge on the
+  terminal state rather than racing to overwrite each other.
 - **Client hangs up mid-stream.** The response's `close` event aborts that
   task's run through the `RunRegistry`, which propagates to the model and MCP
   calls; the executor raises `ExecutorAbortedError("canceled")` and the task

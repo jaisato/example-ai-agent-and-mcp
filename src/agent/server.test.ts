@@ -17,7 +17,7 @@ import {
 } from "./executor.js";
 import type { Logger } from "../shared/logger.js";
 import { parseSseEvents } from "../shared/sse.js";
-import type { Artifact, JsonRpcResponse, Message, StreamResult } from "../shared/types.js";
+import type { Artifact, JsonRpcResponse, Message, StreamResult, Task } from "../shared/types.js";
 
 const noopLogger = {
   debug: vi.fn(),
@@ -547,6 +547,148 @@ describe("message/stream (SSE)", () => {
 
     await vi.waitFor(() => expect(signal?.aborted).toBe(true));
     await vi.waitFor(() => expect(tasks.get(task.id)?.status.state).toBe("canceled"));
+  });
+});
+
+describe("tasks/cancel", () => {
+  function cancelCall(taskId: string, id: string | number = "c1") {
+    return { jsonrpc: "2.0", id, method: "tasks/cancel", params: { id: taskId } };
+  }
+
+  /**
+   * A store that hands back the tasks it creates. `message/send` only reveals a
+   * task id when it answers, which is exactly what a cancel has to beat.
+   */
+  function recordingStore() {
+    const tasks = new TaskStore();
+    const created: Task[] = [];
+    const create = tasks.create.bind(tasks);
+    vi.spyOn(tasks, "create").mockImplementation((opts) => {
+      const task = create(opts);
+      created.push(task);
+      return task;
+    });
+    return { tasks, created };
+  }
+
+  /** A run that blocks until its signal aborts, like a real model call does. */
+  function blockingRun(): { run: RunFn; started: Promise<void> } {
+    let ready: () => void = () => undefined;
+    const started = new Promise<void>((resolve) => {
+      ready = resolve;
+    });
+    const run: RunFn = (_text, opts) =>
+      new Promise((_resolve, reject) => {
+        opts.signal?.addEventListener(
+          "abort",
+          () => reject(new ExecutorAbortedError("canceled", "executor run was canceled")),
+          { once: true },
+        );
+        ready();
+      });
+    return { run, started };
+  }
+
+  it("cancels a task in flight and answers both callers with the canceled task", async () => {
+    const { run, started } = blockingRun();
+    const { tasks, created } = recordingStore();
+    const { app } = makeApp({ run, tasks });
+
+    // Promise.resolve fires the supertest request: on its own it is a lazy
+    // thenable, and nothing would be in flight to cancel.
+    const send = Promise.resolve(request(app).post("/").send(sendMessage("slow question")));
+    await started;
+    const taskId = created[0]?.id;
+    if (!taskId) throw new Error("no task was created");
+
+    const canceled = await request(app).post("/").send(cancelCall(taskId));
+    expect(canceled.body.result.status.state).toBe("canceled");
+    expect(canceled.body.result.status.message.parts[0].text).toMatch(/canceled/i);
+
+    // The request that was still running returns the same canceled task, not
+    // an error and not a completed answer.
+    const sent = await send;
+    expect(sent.status).toBe(200);
+    expect(sent.body.result.id).toBe(taskId);
+    expect(sent.body.result.status.state).toBe("canceled");
+  });
+
+  it("ends an in-flight stream with a canceled status and no artifact", async () => {
+    const { run, started } = blockingRun();
+    const { tasks, created } = recordingStore();
+    const { app } = makeApp({ run, tasks });
+    const url = await listen(app);
+
+    const streamed = collectStream(url, streamMessage("slow question"));
+    await started;
+    const taskId = created[0]?.id;
+    if (!taskId) throw new Error("no task was created");
+    await request(app).post("/").send(cancelCall(taskId));
+
+    const events = results(await streamed);
+    const last = events.at(-1);
+    if (last?.kind !== "status-update") throw new Error("the last event is a status update");
+    expect(last.final).toBe(true);
+    expect(last.status.state).toBe("canceled");
+    expect(events.some((e) => e.kind === "artifact-update")).toBe(false);
+  });
+
+  it("keeps a late answer out of a task that was already canceled", async () => {
+    // The model finished just after the cancel was recorded. The task must not
+    // come back to life, and the caller is told what actually happened.
+    const { tasks, created } = recordingStore();
+    const { app } = makeApp({
+      tasks,
+      run: async () => {
+        const taskId = created[0]?.id;
+        if (!taskId) throw new Error("no task was created");
+        tasks.cancel(taskId);
+        return answer("too late");
+      },
+    });
+
+    const sent = await request(app).post("/").send(sendMessage());
+
+    expect(sent.body.result.status.state).toBe("canceled");
+    expect(sent.body.result.artifacts).toEqual([]);
+    expect(sent.body.result.history.some((m: Message) => m.role === "agent")).toBe(false);
+  });
+
+  it("answers -32002 for a task that already finished", async () => {
+    const { app } = makeApp();
+    const sent = await request(app).post("/").send(sendMessage());
+    const taskId = sent.body.result.id as string;
+
+    const res = await request(app).post("/").send(cancelCall(taskId));
+    expect(res.body.error.code).toBe(-32002);
+    expect(res.body.error.message).toMatch(/not cancelable: it is already completed/);
+    // The task keeps the state it reached.
+    const after = await request(app)
+      .post("/")
+      .send({ jsonrpc: "2.0", id: "g", method: "tasks/get", params: { id: taskId } });
+    expect(after.body.result.status.state).toBe("completed");
+  });
+
+  it("answers -32001 for an unknown task and -32602 for a missing id", async () => {
+    const { app } = makeApp();
+    const unknown = await request(app).post("/").send(cancelCall("missing"));
+    expect(unknown.body.error.code).toBe(-32001);
+
+    const noParams = await request(app)
+      .post("/")
+      .send({ jsonrpc: "2.0", id: 1, method: "tasks/cancel" });
+    expect(noParams.body.error.code).toBe(-32602);
+  });
+
+  it("cancels a task nothing is running for", async () => {
+    // A replica that holds the task but not the run must still record the
+    // decision rather than reporting that there was nothing to cancel.
+    const tasks = new TaskStore();
+    const { app } = makeApp({ tasks });
+    const task = tasks.create({ userMessage: userMessage() });
+
+    const res = await request(app).post("/").send(cancelCall(task.id));
+    expect(res.body.result.status.state).toBe("canceled");
   });
 });
 

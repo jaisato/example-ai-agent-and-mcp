@@ -15,6 +15,7 @@ are implemented internally. Spec: <https://a2aproject.github.io/A2A/>.
 | `message/send`   | RPC method                    | Synchronous turn; returns a `Task`              |
 | `message/stream` | RPC method                    | Same turn over SSE; `text/event-stream`         |
 | `tasks/get`      | RPC method                    | Fetch the latest state of a task                |
+| `tasks/cancel`   | RPC method                    | Stop a running task; it ends `canceled`         |
 
 Not implemented (left as exercises):
 
@@ -141,6 +142,36 @@ The bundled CLI client speaks it with `--stream`:
 
 ```bash
 npm run client -- --stream "Summarise every note."
+```
+
+## `tasks/cancel`
+
+```json
+{ "jsonrpc": "2.0", "id": "2", "method": "tasks/cancel", "params": { "id": "task-…" } }
+```
+
+The result is the task in state `canceled`, with a status message saying so.
+The state machine decides what "cancelable" means, so the answers are:
+
+| Task state                        | Answer                                                   |
+| --------------------------------- | -------------------------------------------------------- |
+| `submitted`, `working`            | `result`: the canceled task                              |
+| `completed`, `failed`, `canceled` | `-32002` "task not cancelable: it is already <state>"    |
+| unknown / expired id              | `-32001` "not found" — the same answer `tasks/get` gives |
+
+Cancelling does two separate things, in this order: it records `canceled` in
+the task store, and it aborts the run if one is in flight **in this process**.
+Recording first means the decision survives a task whose run lives in another
+replica, or none at all. When the run is here, the abort travels down the same
+`AbortSignal` the executor already threads through every model and MCP call,
+so the request that is still waiting — `message/send` or `message/stream` —
+returns the canceled task rather than an error or a stale answer. An answer
+that arrives after the cancel is discarded: a finished task has no exits.
+
+The CLI client cancels by id:
+
+```bash
+npm run client -- --cancel <taskId>
 ```
 
 ## Message shape

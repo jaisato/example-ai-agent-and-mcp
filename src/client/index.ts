@@ -17,16 +17,20 @@ import type {
 /**
  * Minimal A2A client. Discovers an agent via its Agent Card and sends a
  * single text message via `message/send` - or `message/stream`, printing the
- * answer as it is produced. Useful for smoke-testing the agent from the CLI:
+ * answer as it is produced - or cancels a task that is still running. Useful
+ * for smoke-testing the agent from the CLI:
  *
  *     npm run client -- "What is the A2A protocol?"
  *     npm run client -- --stream "Summarise every note."
  *     npm run client -- --agent http://localhost:4000 "..."
+ *     npm run client -- --cancel <taskId>
  *
  * Exit codes: 0 answered, 1 the agent or the transport failed, 2 usage.
  */
 
-const USAGE = "usage: client [--agent <url>] [--token <token>] [--stream] <message>";
+const USAGE =
+  "usage: client [--agent <url>] [--token <token>] [--stream] <message>\n" +
+  "       client [--agent <url>] [--token <token>] --cancel <taskId>";
 
 export class UsageError extends Error {}
 
@@ -35,7 +39,16 @@ export interface CliArgs {
   token?: string;
   /** Use `message/stream` and print the answer as it arrives. */
   stream: boolean;
+  /** Set by `--cancel <taskId>`: cancel that task instead of sending a message. */
+  cancel?: string;
   text: string;
+}
+
+/** Flags that take the next argument as their value. */
+const VALUE_FLAGS = ["--agent", "--token", "--cancel"] as const;
+
+function isValueFlag(a: string): a is (typeof VALUE_FLAGS)[number] {
+  return (VALUE_FLAGS as readonly string[]).includes(a);
 }
 
 export function parseArgs(argv: string[], env: NodeJS.ProcessEnv = process.env): CliArgs {
@@ -43,16 +56,18 @@ export function parseArgs(argv: string[], env: NodeJS.ProcessEnv = process.env):
   // Reuse the same env var as the server so one token in .env serves both.
   let token = env.A2A_AUTH_TOKEN;
   let stream = false;
+  let cancel: string | undefined;
   const rest: string[] = [];
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
-    if (a === "--agent" || a === "--token") {
+    if (a !== undefined && isValueFlag(a)) {
       // A flag with nothing after it used to be swallowed into the message
       // text, so `client "hi" --agent` sent "hi --agent" to the default agent.
       const value = argv[i + 1];
       if (value === undefined) throw new UsageError(`${a} requires a value`);
       if (a === "--agent") agent = value;
-      else token = value;
+      else if (a === "--token") token = value;
+      else cancel = value;
       i++;
     } else if (a === "--stream") {
       stream = true;
@@ -60,7 +75,7 @@ export function parseArgs(argv: string[], env: NodeJS.ProcessEnv = process.env):
       rest.push(a);
     }
   }
-  return { agent, token, stream, text: rest.join(" ").trim() };
+  return { agent, token, stream, cancel, text: rest.join(" ").trim() };
 }
 
 /** Everything the CLI touches in the outside world, replaceable in tests. */
@@ -90,7 +105,7 @@ export async function runClient(rawArgs: string[], io: Partial<ClientIo> = {}): 
     stderr(`${err.message}\n${USAGE}`);
     return 2;
   }
-  if (!args.text) {
+  if (!args.cancel && !args.text) {
     stderr(USAGE);
     return 2;
   }
@@ -127,13 +142,16 @@ export async function runClient(rawArgs: string[], io: Partial<ClientIo> = {}): 
       role: "user",
       parts: [{ kind: "text", text: args.text }],
     };
-    const rpc: JsonRpcRequest = {
-      jsonrpc: "2.0",
-      id: randomUUID(),
-      method: args.stream ? "message/stream" : "message/send",
-      params: { message },
-    };
-    if (args.stream) headers.accept = "text/event-stream";
+    const rpc: JsonRpcRequest = args.cancel
+      ? { jsonrpc: "2.0", id: randomUUID(), method: "tasks/cancel", params: { id: args.cancel } }
+      : {
+          jsonrpc: "2.0",
+          id: randomUUID(),
+          method: args.stream ? "message/stream" : "message/send",
+          params: { message },
+        };
+    const streaming = args.stream && !args.cancel;
+    if (streaming) headers.accept = "text/event-stream";
     const response = await fetchFn(rpcUrl, {
       method: "POST",
       headers,
@@ -145,7 +163,7 @@ export async function runClient(rawArgs: string[], io: Partial<ClientIo> = {}): 
       return 1;
     }
 
-    if (args.stream) return printStream(response, { stdout, write, stderr });
+    if (streaming) return printStream(response, { stdout, write, stderr });
 
     const json = (await response.json()) as JsonRpcResponse<Task>;
     if ("error" in json) {

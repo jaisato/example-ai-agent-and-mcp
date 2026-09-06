@@ -56,6 +56,14 @@ export class InvalidTaskTransition extends Error {
   }
 }
 
+/** Thrown when a task id names nothing the store holds (or holds any more). */
+export class UnknownTask extends Error {
+  constructor(readonly taskId: string) {
+    super(`Unknown task ${taskId}`);
+    this.name = "UnknownTask";
+  }
+}
+
 /**
  * How long an unfinished task keeps that exemption.
  *
@@ -199,6 +207,22 @@ export class TaskStore {
     return task;
   }
 
+  /**
+   * Moves a task to `canceled`, which only `submitted` and `working` allow.
+   *
+   * The state machine is the single source of truth for "cancelable", so a
+   * finished task raises InvalidTaskTransition here rather than being silently
+   * re-marked - the caller turns that into A2A's "task not cancelable". This
+   * only records the decision; stopping the work that is running for the task
+   * is the caller's job (see RunRegistry), and the two are deliberately
+   * separate: a task can be canceled in a replica that is not the one running
+   * it, and a run can be aborted for reasons that are not a cancellation.
+   */
+  cancel(id: string, statusMessage?: Message): Task {
+    if (!this.get(id)) throw new UnknownTask(id);
+    return this.setStatus(id, "canceled", statusMessage);
+  }
+
   appendMessage(id: string, message: Message): Task {
     const task = this.expect(id);
     task.history.push({ ...message, taskId: id, contextId: task.contextId });
@@ -224,7 +248,7 @@ export class TaskStore {
    */
   private expect(id: string): Task {
     const t = this.tasks.get(id);
-    if (!t) throw new Error(`Unknown task ${id}`);
+    if (!t) throw new UnknownTask(id);
     return t;
   }
 

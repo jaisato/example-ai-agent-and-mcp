@@ -26,7 +26,12 @@ import {
   type ExecutorResult,
 } from "./executor.js";
 import type { MessageSendParamsInput } from "./rpc-schemas.js";
-import { formatIssues, messageSendParamsSchema, tasksGetParamsSchema } from "./rpc-schemas.js";
+import {
+  formatIssues,
+  messageSendParamsSchema,
+  tasksCancelParamsSchema,
+  tasksGetParamsSchema,
+} from "./rpc-schemas.js";
 import { RunRegistry } from "./runs.js";
 import {
   artifactChunk,
@@ -36,7 +41,12 @@ import {
   progressMessage,
   statusUpdate,
 } from "./stream.js";
-import type { TaskStore } from "./task-store.js";
+import {
+  InvalidTaskTransition,
+  TERMINAL_STATES,
+  UnknownTask,
+  type TaskStore,
+} from "./task-store.js";
 
 /** Longest accepted `JSON.stringify(params.message)`, in characters. */
 export const DEFAULT_MAX_INPUT_CHARS = 8000;
@@ -124,7 +134,8 @@ interface RpcContext {
  *   GET  /readyz                   → readiness: dependencies are up (public)
  *   POST /                         → JSON-RPC 2.0 endpoint (optionally secured)
  *
- * Methods implemented: `message/send`, `message/stream` (SSE), `tasks/get`.
+ * Methods implemented: `message/send`, `message/stream` (SSE), `tasks/get`,
+ * `tasks/cancel`.
  *
  * HTTP status policy: the HTTP layer only reports transport outcomes. A body
  * that reached the JSON-RPC layer is always answered 200 with a JSON-RPC
@@ -418,6 +429,13 @@ async function callMethod(request: JsonRpcRequest, ctx: RpcContext): Promise<Jso
         if (!task) return rpcError(id, -32001, `Task ${parsed.data.id} not found`);
         return rpcOk(id, task);
       }
+      case "tasks/cancel": {
+        const parsed = tasksCancelParamsSchema.safeParse(params);
+        if (!parsed.success) {
+          return rpcError(id, -32602, `Invalid params: ${formatIssues(parsed.error)}`);
+        }
+        return rpcOk(id, handleTasksCancel(parsed.data.id, ctx));
+      }
       default:
         return rpcError(id, -32601, `Method not found: ${method}`);
     }
@@ -432,6 +450,49 @@ async function callMethod(request: JsonRpcRequest, ctx: RpcContext): Promise<Jso
     ctx.logger.error({ err, method }, "JSON-RPC handler failed");
     return rpcError(id, -32603, "Internal error");
   }
+}
+
+/**
+ * `tasks/cancel`: stop a task that is still running and record it as `canceled`.
+ *
+ * The state machine decides what "cancelable" means - only `submitted` and
+ * `working` lead to `canceled` - so a finished task is refused with A2A's
+ * `-32002` rather than silently re-marked, and an id the store does not hold
+ * (or no longer holds) is `-32001`, the same answer `tasks/get` gives.
+ *
+ * The store is written first and the run aborted second: recording the decision
+ * must not depend on the run being in *this* process. When it is, the abort
+ * unblocks the in-flight `message/send` or `message/stream`, whose executor
+ * raises `ExecutorAbortedError("canceled")`; `failTask` then finds the terminal
+ * state already stored and returns it, so the caller of the original request
+ * receives the canceled task rather than an error.
+ */
+function handleTasksCancel(taskId: string, ctx: RpcContext): Task {
+  let canceled: Task;
+  try {
+    canceled = ctx.tasks.cancel(taskId, cancelMessage(taskId, ctx.tasks.get(taskId)?.contextId));
+  } catch (err) {
+    if (err instanceof UnknownTask) throw new JsonRpcError(-32001, `Task ${taskId} not found`);
+    if (err instanceof InvalidTaskTransition) {
+      throw new JsonRpcError(-32002, `Task ${taskId} is not cancelable: it is already ${err.from}`);
+    }
+    throw err;
+  }
+  const aborted = ctx.runs.abort(taskId, "tasks/cancel");
+  // `aborted: false` is normal, not an error: the task had not started running
+  // here, or another replica holds it.
+  ctx.logger.info({ taskId, aborted }, "task canceled by request");
+  return canceled;
+}
+
+function cancelMessage(taskId: string, contextId?: string): Message {
+  return {
+    messageId: randomUUID(),
+    role: "agent",
+    parts: [{ kind: "text", text: "The request was canceled." }],
+    taskId,
+    ...(contextId ? { contextId } : {}),
+  };
 }
 
 /** What a validated `message/send` or `message/stream` request asks for. */
@@ -593,6 +654,10 @@ async function handleMessageStream(
  * while the executor ran (an unfinished task outliving A2A_ACTIVE_TASK_GRACE_MS)
  * - a detached copy carrying the answer, so the caller still gets it even
  * though `tasks/get` no longer will.
+ *
+ * A task already in a terminal state keeps it: a `tasks/cancel` that landed
+ * just as the model finished means the answer is not wanted, and the state
+ * machine forbids resurrecting a finished task in any case.
  */
 function completeTask(
   ctx: RpcContext,
@@ -623,6 +688,15 @@ function completeTask(
       },
     ],
   };
+
+  const current = ctx.tasks.get(task.id);
+  if (current && TERMINAL_STATES.has(current.status.state)) {
+    ctx.logger.info(
+      { taskId: task.id, state: current.status.state },
+      "answer discarded: the task had already finished",
+    );
+    return { task: current, artifact };
+  }
 
   try {
     ctx.tasks.appendMessage(task.id, agentMessage);
@@ -672,8 +746,14 @@ function failTask(ctx: { tasks: TaskStore; logger: Logger }, task: Task, err: un
   try {
     return ctx.tasks.setStatus(task.id, state, statusMessage);
   } catch (storeErr) {
-    // The task was evicted mid-flight (see above). Answer from the copy we
-    // hold instead of turning a reported failure into an internal error.
+    // Someone else already wrote a terminal state - `tasks/cancel` records
+    // `canceled` the moment it aborts the run, and this handler is what then
+    // observes that abort. The stored task is the one that says what happened.
+    const stored = ctx.tasks.get(task.id);
+    if (stored && TERMINAL_STATES.has(stored.status.state)) return stored;
+
+    // Otherwise the task was evicted mid-flight (see completeTask). Answer from
+    // the copy we hold instead of turning a reported failure into an internal error.
     ctx.logger.warn({ err: storeErr, taskId: task.id }, "task evicted while in flight");
     return { ...task, status: { state, timestamp: nowIso(), message: statusMessage } };
   }

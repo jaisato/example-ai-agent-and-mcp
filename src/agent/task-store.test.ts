@@ -1,5 +1,11 @@
 import { describe, it, expect } from "vitest";
-import { canTransition, InvalidTaskTransition, TaskStore, TERMINAL_STATES } from "./task-store.js";
+import {
+  canTransition,
+  InvalidTaskTransition,
+  TaskStore,
+  TERMINAL_STATES,
+  UnknownTask,
+} from "./task-store.js";
 import type { Message } from "../shared/types.js";
 
 function userMessage(text = "hi"): Message {
@@ -438,5 +444,48 @@ describe("TaskStore lookups", () => {
     expect(() => store.setStatus("nope", "working")).toThrow(/Unknown task/);
     expect(() => store.appendMessage("nope", userMessage())).toThrow(/Unknown task/);
     expect(() => store.setArtifacts("nope", [])).toThrow(/Unknown task/);
+  });
+});
+
+describe("TaskStore.cancel", () => {
+  it("cancels a submitted or working task and records why", () => {
+    for (const state of ["submitted", "working"] as const) {
+      const store = new TaskStore();
+      const task = store.create({ userMessage: userMessage() });
+      if (state === "working") store.setStatus(task.id, "working");
+
+      const message: Message = {
+        messageId: "c",
+        role: "agent",
+        parts: [{ kind: "text", text: "The request was canceled." }],
+      };
+      const canceled = store.cancel(task.id, message);
+
+      expect(canceled.status.state).toBe("canceled");
+      expect(canceled.status.message).toBe(message);
+      expect(store.get(task.id)?.status.state).toBe("canceled");
+    }
+  });
+
+  it("refuses a task that already finished, naming the state it is in", () => {
+    const store = new TaskStore();
+    for (const state of ["completed", "failed", "canceled"] as const) {
+      const task = store.create({ userMessage: userMessage() });
+      store.setStatus(task.id, state);
+      expect(() => store.cancel(task.id)).toThrow(InvalidTaskTransition);
+      expect(() => store.cancel(task.id)).toThrow(new RegExp(`from ${state} to canceled`));
+    }
+  });
+
+  it("tells an unknown task apart from one that cannot be canceled", () => {
+    const store = new TaskStore();
+    expect(() => store.cancel("nope")).toThrow(UnknownTask);
+    // An expired task is unknown, not uncancelable: `get` no longer finds it.
+    let clockValue = 0;
+    const expiring = new TaskStore({ ttlMs: 10, activeGraceMs: 1, clock: () => clockValue });
+    const task = expiring.create({ userMessage: userMessage() });
+    expiring.setStatus(task.id, "completed");
+    clockValue += 1_000;
+    expect(() => expiring.cancel(task.id)).toThrow(UnknownTask);
   });
 });

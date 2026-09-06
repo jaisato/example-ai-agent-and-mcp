@@ -50,6 +50,22 @@ describe("parseArgs token", () => {
   });
 });
 
+describe("parseArgs --cancel", () => {
+  it("takes the task id as its value and needs no message", () => {
+    const args = parseArgs(["--cancel", "task-7"], noEnv);
+    expect(args.cancel).toBe("task-7");
+    expect(args.text).toBe("");
+  });
+
+  it("rejects --cancel with nothing after it", () => {
+    expect(() => parseArgs(["--cancel"], noEnv)).toThrow(/--cancel requires a value/);
+  });
+
+  it("is undefined for an ordinary message", () => {
+    expect(parseArgs(["hello"], noEnv).cancel).toBeUndefined();
+  });
+});
+
 describe("isValidHttpUrl", () => {
   it("accepts http and https URLs", () => {
     expect(isValidHttpUrl("http://localhost:4000")).toBe(true);
@@ -276,6 +292,67 @@ describe("runClient", () => {
 
     expect(await runClient(["hello"], deps)).toBe(1);
     expect(err.join("\n")).toMatch(/valid http\(s\) url/);
+  });
+
+  it("sends tasks/cancel for --cancel and reports the new state", async () => {
+    const canceled: Task = {
+      kind: "task",
+      id: "task-7",
+      contextId: "ctx-1",
+      status: {
+        state: "canceled",
+        timestamp: "2024-01-01T00:00:00.000Z",
+        message: {
+          messageId: "s",
+          role: "agent",
+          parts: [{ kind: "text", text: "The request was canceled." }],
+        },
+      },
+      history: [],
+      artifacts: [],
+    };
+    const { fetchFn, calls } = fakeFetch({
+      rpcBody: { jsonrpc: "2.0", id: "1", result: canceled },
+    });
+    const { deps, out, err } = io(fetchFn);
+
+    expect(await runClient(["--cancel", "task-7"], deps)).toBe(0);
+
+    const body = JSON.parse(calls[1]?.init?.body as string) as {
+      method: string;
+      params: { id: string };
+    };
+    expect(body.method).toBe("tasks/cancel");
+    expect(body.params).toEqual({ id: "task-7" });
+    // No `accept: text/event-stream`: a cancel is one JSON answer even with
+    // --stream on the command line.
+    expect(rpcHeaders(calls).accept).toBeUndefined();
+    expect(out).toEqual(["The request was canceled."]);
+    expect(err.at(-1)).toMatch(/state=canceled/);
+  });
+
+  it("reports the agent's refusal to cancel a finished task", async () => {
+    const { fetchFn } = fakeFetch({
+      rpcBody: {
+        jsonrpc: "2.0",
+        id: "1",
+        error: { code: -32002, message: "Task task-7 is not cancelable: it is already completed" },
+      },
+    });
+    const { deps, err } = io(fetchFn);
+
+    expect(await runClient(["--cancel", "task-7"], deps)).toBe(1);
+    expect(err.join("\n")).toMatch(/not cancelable/);
+  });
+
+  it("does not stream a cancel even when --stream is given", async () => {
+    const { fetchFn, calls } = fakeFetch({});
+    const { deps } = io(fetchFn);
+
+    await runClient(["--stream", "--cancel", "task-7"], deps);
+
+    const body = JSON.parse(calls[1]?.init?.body as string) as { method: string };
+    expect(body.method).toBe("tasks/cancel");
   });
 });
 
