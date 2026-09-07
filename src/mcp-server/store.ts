@@ -276,11 +276,15 @@ export class KnowledgeBase {
     return this.serialize(async () => {
       const note = this.notes.find((n) => n.id === id);
       if (!note) throw new NoteNotFound(id);
-      const notes = this.notes.filter((n) => n.id !== id);
       const stored = this.stored.filter((n) => n.id !== id);
       await this.writeAtomic(stored);
-      this.notes = notes;
       this.stored = stored;
+      // Rebuilt rather than filtered, because the removal freed a slot and a
+      // note the count cap was holding back takes it - by the same rule a
+      // restart applies. Filtering the served list alone left the two views
+      // disagreeing: a note added afterwards was served from memory, and the
+      // next start gave the slot to the older held-back note and hid it.
+      this.notes = servedBy(stored, { maxNotes: this.maxNotes, maxNoteChars: this.maxNoteChars });
       return note;
     });
   }
@@ -382,6 +386,17 @@ function noteSize(note: { title: string; body: string; tags: string[] }): number
  * on disk with every mutation, so raising the cap again brings everything back
  * and nothing is lost to a setting.
  */
+/**
+ * Which of a file's notes the caps let this run serve.
+ *
+ * One rule, in one place: it decides the served view at start-up and again
+ * whenever a mutation changes how many notes there is room for, so what is in
+ * memory and what the next start would load cannot disagree.
+ */
+function servedBy(notes: Note[], caps: { maxNotes: number; maxNoteChars: number }): Note[] {
+  return notes.filter((note) => noteSize(note) <= caps.maxNoteChars).slice(0, caps.maxNotes);
+}
+
 function withinCaps(
   notes: Note[],
   caps: { maxNotes: number; maxNoteChars: number },
@@ -389,7 +404,7 @@ function withinCaps(
   path: string,
 ): Note[] {
   const sized = notes.filter((note) => noteSize(note) <= caps.maxNoteChars);
-  const kept = sized.slice(0, caps.maxNotes);
+  const kept = servedBy(notes, caps);
 
   const oversized = notes.length - sized.length;
   const surplus = sized.length - kept.length;

@@ -292,15 +292,53 @@ describe("KnowledgeBase caps", () => {
 
     await kb.update(kb.list()[0]!.id, { title: "n1x" });
     await kb.remove(kb.list()[1]!.id);
-    // Removing a served note frees a slot, so the add is accepted.
-    await kb.add({ title: "n5", body: "ok" });
 
-    expect((await notesOnDisk(path)).map((n) => n.title)).toEqual(["n1x", "n2", "n4", "n5"]);
+    expect((await notesOnDisk(path)).map((n) => n.title)).toEqual(["n1x", "n2", "n4"]);
 
     // Which is what the promise in the warning is worth: raise the caps and
     // everything that was only hidden is served again.
     const raised = await KnowledgeBase.open(path, { maxNotes: 10, maxNoteChars: 1000 });
-    expect(raised.list().map((n) => n.title)).toEqual(["n1x", "n2", "n4", "n5"]);
+    expect(raised.list().map((n) => n.title)).toEqual(["n1x", "n2", "n4"]);
+  });
+
+  /**
+   * A removal frees a slot, and the note the count cap was holding back takes
+   * it - which is what the next start would do with that slot anyway.
+   *
+   * Filtering the served list alone left the two views disagreeing: memory
+   * showed one slot free, a note added into it was served from memory, and the
+   * next start gave the slot to the older held-back note and hid the new one.
+   */
+  it("gives a freed slot to the note the caps were holding back", async () => {
+    const path = join(dir, "kb.json");
+    const stored = (id: number, body: string) => ({
+      id: `0000000${id}-0000-4000-8000-00000000000${id}`,
+      title: `n${id}`,
+      body,
+      tags: [],
+      createdAt: "2024-01-01T00:00:00.000Z",
+    });
+    await writeFile(
+      path,
+      JSON.stringify({ notes: [stored(1, "ok"), stored(3, "ok"), stored(4, "ok")] }),
+      "utf8",
+    );
+
+    const caps = { maxNotes: 2, maxNoteChars: 10, onWarn: vi.fn() };
+    const kb = await KnowledgeBase.open(path, caps);
+    expect(kb.list().map((n) => n.title)).toEqual(["n1", "n3"]);
+
+    await kb.remove(kb.list()[1]!.id);
+
+    expect(kb.list().map((n) => n.title)).toEqual(["n1", "n4"]);
+
+    const restarted = await KnowledgeBase.open(path, caps);
+    expect(restarted.list().map((n) => n.title)).toEqual(kb.list().map((n) => n.title));
+
+    // And the store is full again, which is the truth rather than a slot only
+    // memory believes in: a note added into it was hidden by n4 on the next
+    // start.
+    await expect(kb.add({ title: "n5", body: "ok" })).rejects.toThrow(/full/);
   });
 });
 

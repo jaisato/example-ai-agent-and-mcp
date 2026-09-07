@@ -1,47 +1,87 @@
 /**
  * Server-Sent Events, as a client reads them.
  *
- * Yields the `data` payload of each event in a `text/event-stream` body: lines
- * are split on `\n` (a trailing `\r` is dropped), `data:` fields of one event
- * are joined with newlines, comment lines (`: keep-alive`) are skipped, and a
- * blank line ends the event. Other fields (`event`, `id`, `retry`) are ignored -
- * A2A only uses `data`. A trailing event without its blank line is flushed at
- * the end of the body so a stream that is cut short still yields what arrived.
+ * Yields the `data` payload of each event in a `text/event-stream` body:
+ * `data:` fields of one event are joined with newlines, comment lines
+ * (`: keep-alive`) are skipped, and a blank line ends the event. Other fields
+ * (`event`, `id`, `retry`) are ignored - A2A only uses `data`. A trailing event
+ * without its blank line is flushed at the end of the body so a stream that is
+ * cut short still yields what arrived.
+ *
+ * Lines end with CRLF, CR or LF, all three of which the format allows. Only
+ * `\n` was looked for, so a server that terminates with bare carriage returns
+ * produced no line at all: the whole stream accumulated in the buffer and came
+ * out at the end as one malformed payload rather than as its events. The
+ * bundled server emits LF, which is why nothing here noticed.
  */
 export async function* parseSseEvents(body: AsyncIterable<Uint8Array>): AsyncGenerator<string> {
   const decoder = new TextDecoder();
   let buffer = "";
   let data: string[] = [];
 
+  /** Consumes one line; returns the event it completed, if it completed one. */
+  const take = (line: string): string | null => {
+    if (line === "") {
+      if (data.length === 0) return null;
+
+      const event = data.join("\n");
+      data = [];
+      return event;
+    }
+
+    if (!line.startsWith(":")) {
+      const colon = line.indexOf(":");
+      const field = colon === -1 ? line : line.slice(0, colon);
+      let value = colon === -1 ? "" : line.slice(colon + 1);
+      if (value.startsWith(" ")) value = value.slice(1);
+      if (field === "data") data.push(value);
+    }
+
+    return null;
+  };
+
   for await (const chunk of body) {
     buffer += decoder.decode(chunk, { stream: true });
-    let newline = buffer.indexOf("\n");
-    while (newline !== -1) {
-      let line = buffer.slice(0, newline);
-      buffer = buffer.slice(newline + 1);
-      if (line.endsWith("\r")) line = line.slice(0, -1);
 
-      if (line === "") {
-        if (data.length > 0) {
-          yield data.join("\n");
-          data = [];
-        }
-      } else if (!line.startsWith(":")) {
-        const colon = line.indexOf(":");
-        const field = colon === -1 ? line : line.slice(0, colon);
-        let value = colon === -1 ? "" : line.slice(colon + 1);
-        if (value.startsWith(" ")) value = value.slice(1);
-        if (field === "data") data.push(value);
-      }
-      newline = buffer.indexOf("\n");
+    for (let split = nextLine(buffer, false); split !== null; split = nextLine(buffer, false)) {
+      buffer = split[1];
+      const event = take(split[0]);
+      if (event !== null) yield event;
     }
   }
 
   buffer += decoder.decode();
-  const last = buffer.endsWith("\r") ? buffer.slice(0, -1) : buffer;
-  if (last.startsWith("data:")) {
-    const value = last.slice("data:".length);
-    data.push(value.startsWith(" ") ? value.slice(1) : value);
+
+  // Again with the stream ended, which is what settles a buffer left holding a
+  // lone CR: mid-stream it may be the first half of a CRLF the next chunk
+  // completes, and at the end it is a line terminator like any other.
+  for (let split = nextLine(buffer, true); split !== null; split = nextLine(buffer, true)) {
+    buffer = split[1];
+    const event = take(split[0]);
+    if (event !== null) yield event;
   }
+
+  // Whatever is left has no terminator at all.
+  if (buffer !== "") take(buffer);
   if (data.length > 0) yield data.join("\n");
+}
+
+const LINE_BREAK = /\r\n|[\r\n]/;
+
+/**
+ * The next line and what follows it, or null when the buffer holds no complete
+ * line yet.
+ *
+ * A CR at the very end of a buffer that is still being filled is not a line
+ * break yet: the next chunk may begin with the LF that makes it a CRLF, and
+ * splitting there would invent a blank line - which in this format is the end
+ * of an event, so the payload would be cut in two.
+ */
+function nextLine(buffer: string, streamEnded: boolean): [string, string] | null {
+  const match = LINE_BREAK.exec(buffer);
+
+  if (match === null) return null;
+  if (!streamEnded && match[0] === "\r" && match.index === buffer.length - 1) return null;
+
+  return [buffer.slice(0, match.index), buffer.slice(match.index + match[0].length)];
 }

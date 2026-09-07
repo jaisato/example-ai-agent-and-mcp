@@ -56,6 +56,28 @@ async function run(signal: string, deps: ShutdownDeps): Promise<void> {
     exited = true;
     exit(code);
   };
+
+  // Whether the deadline passed. Cutting the connections is what releases the
+  // server.close() await below, so from that moment the two paths run side by
+  // side and the graceful one would otherwise report the tidy exit this
+  // shutdown did not have.
+  let timedOut = false;
+
+  /**
+   * One stop of the MCP child, however many paths ask for it.
+   *
+   * Both do, once the hard stop has cut the connections. `stop()` is
+   * idempotent, so calling it twice is harmless in itself - but the second
+   * call returns as soon as the first has cleared the connection, and the
+   * caller behind it then carried on as though the child were down while the
+   * first was still reaping it.
+   */
+  let stopping: Promise<void> | undefined;
+  const stopMcp = (): Promise<void> =>
+    (stopping ??= mcp.stop().catch((err: unknown) => {
+      logger.warn({ err }, "stopping the MCP server failed");
+    }));
+
   /**
    * The hard stop still takes the MCP child down before it goes.
    *
@@ -67,7 +89,7 @@ async function run(signal: string, deps: ShutdownDeps): Promise<void> {
    *
    * Bounded in its turn, because this path is reached exactly when something is
    * refusing to finish, and waiting on the child would be one more thing to
-   * hang on. The exit happens either way.
+   * hang on. The exit happens either way, and with code 1.
    */
   const stopMcpThenExit = async (): Promise<void> => {
     let giveUp: ReturnType<typeof setTimeout> | undefined;
@@ -75,18 +97,14 @@ async function run(signal: string, deps: ShutdownDeps): Promise<void> {
       giveUp = setTimeout(resolve, Math.min(HARD_STOP_MCP_MS, timeoutMs));
     });
 
-    await Promise.race([
-      mcp.stop().catch((err: unknown) => {
-        logger.warn({ err }, "stopping the MCP server failed");
-      }),
-      grace,
-    ]);
+    await Promise.race([stopMcp(), grace]);
 
     clearTimeout(giveUp);
     finish(1);
   };
 
   const hardStop = setTimeout(() => {
+    timedOut = true;
     logger.error({ timeoutMs }, "shutdown timed out; closing the remaining connections");
     server.closeAllConnections();
     void stopMcpThenExit();
@@ -100,9 +118,7 @@ async function run(signal: string, deps: ShutdownDeps): Promise<void> {
     server.close(() => resolve());
     server.closeIdleConnections();
   });
-  await mcp.stop().catch((err: unknown) => {
-    logger.warn({ err }, "stopping the MCP server failed");
-  });
+  await stopMcp();
   // Last: a persistent store has a file handle and a WAL to check-point, and
   // nothing may still be mid-write by the time it goes.
   try {
@@ -111,6 +127,12 @@ async function run(signal: string, deps: ShutdownDeps): Promise<void> {
     logger.warn({ err }, "closing the task store failed");
   }
   clearTimeout(hardStop);
+
+  // The deadline passed, so this is the tail of a shutdown that already failed:
+  // everything above still had to happen - the store especially - but the exit
+  // is the hard stop's to make, and it makes it 1.
+  if (timedOut) return;
+
   logger.info("shutdown complete");
   finish(0);
 }

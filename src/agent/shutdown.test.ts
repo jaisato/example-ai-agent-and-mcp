@@ -248,6 +248,53 @@ describe("createShutdown", () => {
     expect((await outcome).answered).toBe(false);
   });
 
+  /**
+   * The tidy exit code cannot be reported for a shutdown that timed out.
+   *
+   * Cutting the connections is what releases the `server.close()` await, so
+   * from that moment the graceful path runs beside the hard stop. It called
+   * `mcp.stop()` again; the real client clears its connection before awaiting
+   * the child, so that second call returns at once and `finish(0)` beat the
+   * hard stop's `finish(1)` - a failed shutdown reported as clean, while the
+   * child was still being reaped. One shared stop, and the exit code belongs
+   * to the deadline that passed.
+   */
+  it("exits 1 even when the graceful path finishes behind the hard stop", async () => {
+    const { server, base, run } = await liveServer();
+    servers.push(server);
+    const exit = vi.fn();
+    let calls = 0;
+    // The real client's shape: the first stop reaps the child, a second one
+    // finds nothing left to do and returns immediately.
+    const stop = vi.fn(() =>
+      ++calls === 1 ? new Promise<void>((resolve) => setTimeout(resolve, 300)) : Promise.resolve(),
+    );
+
+    const outcome = fetch(`${base}/`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: RPC_BODY,
+    }).then(
+      () => ({ answered: true as const }),
+      (err: unknown) => ({ answered: false as const, err }),
+    );
+    await vi.waitFor(() => expect(run).toHaveBeenCalled());
+
+    void createShutdown({
+      server,
+      mcp: { stop },
+      logger: makeLogger(),
+      timeoutMs: 20,
+      exit,
+    })("SIGTERM");
+
+    await vi.waitFor(() => expect(exit).toHaveBeenCalled(), { timeout: 2_000 });
+    expect(exit).toHaveBeenCalledWith(1);
+    expect(exit).toHaveBeenCalledTimes(1);
+    expect(stop).toHaveBeenCalledTimes(1);
+    expect((await outcome).answered).toBe(false);
+  });
+
   /** And it is still bounded: a child that will not go does not hold the exit. */
   it("exits anyway when the MCP child will not stop", async () => {
     const { server, base, run } = await liveServer();
