@@ -123,6 +123,62 @@ describe("KnowledgeBase.open", () => {
     expect(onWarn.mock.calls[0]?.[0]).toContain(backups[0]);
   });
 
+  /**
+   * noteSize() weighs the title, the body and the text of the tags, because
+   * those are what a note is. An id, a timestamp and the *number* of tags are
+   * not: an id of a megabyte is inside any maxNoteChars by that measure and
+   * rides into every resources/list entry, and a hundred thousand empty tags
+   * join to nothing at all and still travel in every answer carrying the note.
+   * Both are past what an MCP frame holds, so the file is refused on load - the
+   * way a duplicate id is - rather than half-served.
+   */
+  it.each([
+    ["an id longer than a URI should carry", { id: "x".repeat(201) }],
+    ["an empty id, which no URI can name", { id: "" }],
+    ["a timestamp that is not one", { createdAt: "2024".repeat(100) }],
+    ["more tags than an answer should carry", { tags: Array.from({ length: 101 }, () => "") }],
+  ])("refuses a file whose note carries %s", async (_what, overrides) => {
+    const path = join(dir, "kb.json");
+    const note = {
+      id: "n1",
+      title: "Runbook",
+      body: "b",
+      tags: [],
+      createdAt: "2024-01-01T00:00:00.000Z",
+      ...overrides,
+    };
+    await writeFile(path, JSON.stringify({ notes: [note] }), "utf8");
+    const onWarn = vi.fn();
+
+    const kb = await KnowledgeBase.open(path, { onWarn });
+
+    expect((await readdir(dir)).filter((f) => f.startsWith("kb.json.corrupt-"))).toHaveLength(1);
+    expect(kb.list()).toHaveLength(3);
+    expect(onWarn).toHaveBeenCalledOnce();
+  });
+
+  /** And what a note legitimately holds still loads. */
+  it("opens a file whose note sits inside those bounds", async () => {
+    const path = join(dir, "kb.json");
+    await writeFile(
+      path,
+      JSON.stringify({
+        notes: [
+          {
+            id: "x".repeat(200),
+            title: "Runbook",
+            body: "b",
+            tags: Array.from({ length: 100 }, (_, i) => `t${i}`),
+            createdAt: "2024-01-01T00:00:00.000Z",
+          },
+        ],
+      }),
+      "utf8",
+    );
+
+    expect((await KnowledgeBase.open(path)).list()).toHaveLength(1);
+  });
+
   /** Distinct ids in the same file are not a clash, however alike the notes. */
   it("opens a file whose notes differ only by their ids", async () => {
     const path = join(dir, "kb.json");

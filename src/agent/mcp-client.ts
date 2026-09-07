@@ -168,17 +168,31 @@ export class McpToolClient implements ToolProvider {
     let cursor: string | undefined;
     let complete = false;
 
-    for (let page = 0; page < MAX_TOOL_PAGES; page++) {
+    let chars = 0;
+    let overBudget = false;
+
+    for (let page = 0; page < MAX_TOOL_PAGES && !overBudget; page++) {
       const answer = await client.listTools(cursor ? { cursor } : undefined, {
         signal: options.signal,
       });
       for (const t of answer.tools) {
-        tools.push({
+        const tool: McpToolDescriptor = {
           name: t.name,
           description: t.description ?? "",
           inputSchema: t.inputSchema ?? { type: "object", properties: {} },
-        });
+        };
+        chars += JSON.stringify(tool).length;
+
+        if (tools.length >= MAX_TOOLS || chars > MAX_TOOL_LIST_CHARS) {
+          overBudget = true;
+          break;
+        }
+
+        tools.push(tool);
       }
+
+      if (overBudget) break;
+
       const next = answer.nextCursor;
       if (!next || next === cursor) {
         complete = true;
@@ -194,8 +208,10 @@ export class McpToolClient implements ToolProvider {
     // again and a server that comes back under the bound is read whole.
     if (!complete) {
       this.logger.warn(
-        { pages: MAX_TOOL_PAGES, tools: tools.length },
-        "MCP server has more tool pages than we read; the list is incomplete and will not be cached",
+        { pages: MAX_TOOL_PAGES, tools: tools.length, chars, overBudget },
+        overBudget
+          ? "MCP server advertises more tools than we will hold; the list is incomplete and will not be cached"
+          : "MCP server has more tool pages than we read; the list is incomplete and will not be cached",
       );
 
       return tools;
@@ -319,7 +335,19 @@ export class McpToolClient implements ToolProvider {
       this.forgetTools();
       this.logger.info("MCP server changed its tool list; it will be read again");
     });
-    await client.connect(transport);
+    try {
+      await client.connect(transport);
+    } catch (err) {
+      // The transport spawns the child before the handshake starts, so a
+      // rejection here - an unsupported initialize answer, a server that dies
+      // mid-negotiation - leaves a running child nobody is holding: start()
+      // propagates, the pool only stops the clients whose start() fulfilled,
+      // and the entrypoint exits with the SDK's own cleanup still in flight.
+      // Closed here, before the caller ever hears about it.
+      await Promise.allSettled([client.close(), transport.close()]);
+
+      throw err;
+    }
 
     // stop() only closes what it can see. A reconnect timer that fired just
     // before shutdown is still awaiting this connect, and publishing it now
@@ -393,6 +421,20 @@ export class McpToolClient implements ToolProvider {
 
 /** Pages of `tools/list` this follows before giving up on a server's cursor. */
 const MAX_TOOL_PAGES = 50;
+
+/**
+ * How much of a server's catalogue this will hold, and hand to the model.
+ *
+ * The page bound alone bounded nothing: fifty individually acceptable frames
+ * still add up, every descriptor and input schema was appended without a total,
+ * and the executor puts the whole catalogue in every model request - so a
+ * server with a large but valid catalogue could take the memory of the process
+ * and then the room in the request, leaving that configuration unable to answer
+ * at all. These are bounds, not recommendations: a server anywhere near them is
+ * one to look at.
+ */
+const MAX_TOOLS = 200;
+const MAX_TOOL_LIST_CHARS = 200_000;
 
 /**
  * A tool result as the model should read it.

@@ -543,6 +543,65 @@ describe("McpToolClient", () => {
     );
   });
 
+  /**
+   * The transport spawns the child before the handshake begins, so a handshake
+   * that rejects leaves a running child nobody is holding: start() propagates,
+   * the pool only stops the clients whose start() fulfilled, and the
+   * entrypoint exits. Closed here, before the caller hears about it.
+   */
+  it("closes the child when the handshake rejects after the spawn", async () => {
+    const transport = fakeTransport();
+    const client = fakeClient({
+      connect: vi.fn().mockRejectedValue(new Error("unsupported protocol version")),
+    });
+    const { mcp } = makeMcp({ clients: [client], transport });
+
+    await expect(mcp.start()).rejects.toThrow("unsupported protocol version");
+
+    expect(client.close).toHaveBeenCalledOnce();
+    expect(transport.close).toHaveBeenCalledOnce();
+    expect(mcp.isHealthy()).toBe(false);
+  });
+
+  /**
+   * Fifty pages bounded the round trips and nothing else: every descriptor and
+   * input schema was appended without a total, and the executor puts the whole
+   * catalogue in each model request - so a large but valid catalogue took the
+   * memory of the process and then the room in the request. Cut at the budget
+   * and, like a list the page bound cut short, not cached: what is served is a
+   * prefix, and a prefix must not become this connection's tool list for good.
+   */
+  it("stops reading a catalogue past what it will hold, and does not cache it", async () => {
+    const page = (from: number) =>
+      Array.from({ length: 100 }, (_, i) => ({
+        name: `tool_${from + i}`,
+        description: "x".repeat(2_000),
+      }));
+    const listTools = vi
+      .fn()
+      .mockResolvedValueOnce({ tools: page(0), nextCursor: "a" })
+      .mockResolvedValueOnce({ tools: page(100), nextCursor: "b" })
+      .mockResolvedValue({ tools: page(200), nextCursor: "c" });
+    const { mcp, logger } = makeMcp({ clients: [fakeClient({ listTools })] });
+
+    await mcp.start();
+    const tools = await mcp.listTools();
+
+    // Bounded, and short of everything the server offered.
+    expect(tools.length).toBeGreaterThan(0);
+    expect(tools.length).toBeLessThanOrEqual(200);
+    expect(listTools.mock.calls.length).toBeLessThan(50);
+    expect(logger.warn).toHaveBeenCalledWith(
+      expect.objectContaining({ overBudget: true }),
+      expect.stringContaining("more tools than we will hold"),
+    );
+
+    // Not cached: the next turn asks again rather than keeping the prefix.
+    const afterFirst = listTools.mock.calls.length;
+    await mcp.listTools();
+    expect(listTools.mock.calls.length).toBeGreaterThan(afterFirst);
+  });
+
   it("rejects start() when the child cannot be spawned, and schedules no reconnect", async () => {
     vi.useFakeTimers();
     const client = fakeClient({ connect: vi.fn().mockRejectedValue(new Error("spawn ENOENT")) });

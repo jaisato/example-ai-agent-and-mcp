@@ -12,12 +12,24 @@ export interface Note {
 }
 
 /** Shape persisted on disk. Validated on load so a corrupt file can't crash us. */
+/**
+ * The fields the size cap does not measure are bounded here instead.
+ *
+ * noteSize() weighs the title, the body and the text of the tags, because
+ * those are what a note is. An id, a timestamp and the number of tags are not
+ * content, and a file this server did not write can put anything in them: an
+ * id of a megabyte rides into every `resources/list` entry, and a hundred
+ * thousand empty tags join to nothing at all and still travel in every answer
+ * that carries the note. Both are inside `maxNoteChars` by that measure and
+ * past what an MCP frame will hold. Bounded on the way in, like a duplicate
+ * id, so the file is refused rather than half-served.
+ */
 const NoteSchema = z.object({
-  id: z.string(),
+  id: z.string().min(1).max(200),
   title: z.string(),
   body: z.string(),
-  tags: z.array(z.string()).default([]),
-  createdAt: z.string(),
+  tags: z.array(z.string()).max(100).default([]),
+  createdAt: z.string().max(64),
 });
 /**
  * Ids are identities, so two notes may not share one.
