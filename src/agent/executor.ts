@@ -48,6 +48,21 @@ Never quote the object to the user - explain in their own words what happened.`;
 export const DEFAULT_MAX_TOOL_TURNS = 6;
 
 /**
+ * Characters of tool output one run may carry, over every call it makes.
+ *
+ * Each result is already cut to its own limit, and that bounds one of them and
+ * nothing else: a single response may ask for a hundred tool calls, this loop
+ * runs all of them, and every result goes both into the next model request and
+ * into the artifact the task keeps. A hundred results at the per-result limit
+ * is megabytes - past the model's context on the way out, and retained memory
+ * per task on the way back. Past this, calls still run and their output still
+ * reaches the artifact; what the model is handed is a line saying the budget is
+ * spent, which is short, non-empty (the API rejects an empty tool_result) and
+ * true.
+ */
+export const DEFAULT_MAX_TOOL_RESULT_CHARS = 400_000;
+
+/**
  * Output cap per model call. It is a ceiling, not a target - only generated
  * tokens are billed - and a low ceiling cuts answers off mid-sentence, which
  * surfaces as `stop_reason: "max_tokens"`. 16k keeps a non-streaming call
@@ -73,6 +88,22 @@ const TRUNCATED_FALLBACK =
 const REFUSAL_FALLBACK = "The agent declined to answer this request.";
 const NO_ANSWER_FALLBACK = "(no answer)";
 
+/**
+ * Stands in for a result the run has no room left to carry. Short, non-empty -
+ * the API rejects an empty tool_result - and it says what happened, so the
+ * model reads a missing result as missing rather than as an empty answer.
+ */
+const TOOL_BUDGET_SPENT =
+  "[the tool ran; its output is not shown because this run's tool-output budget is spent]";
+
+/** How much of the model's request one tool result takes up. */
+function contentLength(content: ToolResultBlockParam["content"]): number {
+  if (typeof content === "string") return content.length;
+  if (!Array.isArray(content)) return 0;
+
+  return content.reduce((total, block) => total + JSON.stringify(block).length, 0);
+}
+
 export interface ExecutorOptions {
   apiKey: string;
   model: string;
@@ -80,6 +111,8 @@ export interface ExecutorOptions {
   maxTokens?: number;
   /** Default DEFAULT_MAX_TOOL_TURNS. */
   maxToolTurns?: number;
+  /** Default DEFAULT_MAX_TOOL_RESULT_CHARS, over the whole run. */
+  maxToolResultChars?: number;
   /** Default DEFAULT_REQUEST_TIMEOUT_MS. */
   requestTimeoutMs?: number;
   /** Default DEFAULT_MAX_RETRIES. */
@@ -197,6 +230,7 @@ export class AgentExecutor {
   private readonly model: string;
   private readonly maxTokens: number;
   private readonly maxToolTurns: number;
+  private readonly maxToolResultChars: number;
   private readonly runTimeoutMs: number;
 
   constructor(
@@ -214,6 +248,7 @@ export class AgentExecutor {
     this.model = opts.model;
     this.maxTokens = opts.maxTokens ?? DEFAULT_MAX_TOKENS;
     this.maxToolTurns = opts.maxToolTurns ?? DEFAULT_MAX_TOOL_TURNS;
+    this.maxToolResultChars = opts.maxToolResultChars ?? DEFAULT_MAX_TOOL_RESULT_CHARS;
     this.runTimeoutMs = opts.runTimeoutMs ?? DEFAULT_RUN_TIMEOUT_MS;
   }
 
@@ -268,6 +303,9 @@ export class AgentExecutor {
     // are actually in.
     let rounds = 0;
     let turn = 0;
+    // Tool output handed to the model so far, over the whole run.
+    let spent = 0;
+    let warnedAboutBudget = false;
 
     for (; rounds < this.maxToolTurns; turn++) {
       signal.throwIfAborted();
@@ -296,7 +334,30 @@ export class AgentExecutor {
 
       const toolResults: ToolResultBlockParam[] = [];
       for (const use of toolUses) {
-        toolResults.push(await this.invoke(use, toolCalls, signal, log, onEvent));
+        const result = await this.invoke(use, toolCalls, signal, log, onEvent);
+
+        const length = contentLength(result.content);
+
+        if (spent + length > this.maxToolResultChars) {
+          // The call ran and its output is in the artifact; what the model is
+          // handed is this, because carrying it would put the run past its
+          // budget. Refused rather than trimmed to what is left, so the budget
+          // is a ceiling and not a floor - and counted per run rather than per
+          // result, because one result is already bounded and a hundred of them
+          // are not.
+          if (!warnedAboutBudget) {
+            log.warn(
+              { chars: spent, needed: length, limit: this.maxToolResultChars },
+              "tool output budget spent",
+            );
+            warnedAboutBudget = true;
+          }
+          toolResults.push({ ...result, content: TOOL_BUDGET_SPENT });
+          continue;
+        }
+
+        spent += length;
+        toolResults.push(result);
       }
       messages.push({ role: "user", content: toolResults });
       rounds++;
@@ -314,7 +375,27 @@ export class AgentExecutor {
       onEvent,
     );
     accumulate(usage, final);
-    return this.finish(final, toolCalls, usage, log);
+
+    // A pause is not an answer, and switching tools off does not make it one:
+    // the API says a paused turn is still running and is resumed by sending it
+    // back unchanged. Only pauses inside the loop above were resumed, so a
+    // pause here was stored as the task's answer - "(no answer)", or half of
+    // one. What bounds the resuming is the run deadline every call carries.
+    let resumed = final;
+    while (resumed.stop_reason === "pause_turn") {
+      signal.throwIfAborted();
+      log.debug({ turn }, "the forced final turn paused; resuming");
+      messages.push({ role: "assistant", content: resumed.content });
+      onEvent?.({ type: "turn_start", turn: ++turn });
+      resumed = await this.create(
+        { tools, messages, tool_choice: { type: "none" } },
+        signal,
+        onEvent,
+      );
+      accumulate(usage, resumed);
+    }
+
+    return this.finish(resumed, toolCalls, usage, log);
   }
 
   /**

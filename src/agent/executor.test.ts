@@ -466,6 +466,41 @@ describe("AgentExecutor.run", () => {
     expect(rolesPerCall).toEqual([["user"], ["user", "assistant"]]);
   });
 
+  it("stops handing tool output to the model once the run's budget is spent", async () => {
+    // Three calls in one response, each answering with half the budget.
+    const create = vi
+      .fn()
+      .mockResolvedValueOnce({
+        stop_reason: "tool_use",
+        content: [
+          { type: "tool_use", id: "t1", name: "kb_search", input: {} },
+          { type: "tool_use", id: "t2", name: "kb_search", input: {} },
+          { type: "tool_use", id: "t3", name: "kb_search", input: {} },
+        ],
+      })
+      .mockResolvedValueOnce({
+        stop_reason: "end_turn",
+        content: [{ type: "text", text: "done" }],
+      });
+    const big = "x".repeat(60);
+    const mcp = fakeMcp({ callTool: vi.fn().mockResolvedValue(big) });
+
+    await buildExecutor(create, mcp, { maxToolResultChars: 100 }).run("q");
+
+    const results = (paramsOfCall(create, 1) as { messages: { content: unknown }[] }).messages
+      .flatMap((m) => (Array.isArray(m.content) ? m.content : []))
+      .filter((b: { type?: string }) => b.type === "tool_result") as { content: string }[];
+
+    // Every call ran, and only the first fits: the run carries 60 of its 100
+    // characters and the rest are a line saying so.
+    expect(mcp.callTool).toHaveBeenCalledTimes(3);
+    expect(results.map((r) => r.content)).toEqual([
+      big,
+      expect.stringContaining("budget is spent"),
+      expect.stringContaining("budget is spent"),
+    ]);
+  });
+
   it("does not spend the tool budget on pauses", async () => {
     // Two pauses, then a tool round, then a pause, then a tool round, then the
     // answer - with a budget of three rounds. Counted together, the six calls
@@ -509,6 +544,31 @@ describe("AgentExecutor.run", () => {
 });
 
 describe("AgentExecutor stop reasons", () => {
+  it("resumes a forced final turn that comes back paused", async () => {
+    // Budget of one round: a tool round, then the forced final call - which
+    // pauses twice before answering. A pause is the API saying the turn is
+    // still running, and switching tools off does not make it terminal.
+    const stops = ["tool_use", "pause_turn", "pause_turn", "end_turn"] as const;
+    let call = 0;
+    const create = vi.fn(() => {
+      const stop = stops[call++];
+      return Promise.resolve(
+        stop === "tool_use"
+          ? {
+              stop_reason: "tool_use",
+              content: [{ type: "tool_use", id: "t1", name: "kb_search", input: {} }],
+            }
+          : { stop_reason: stop, content: [{ type: "text", text: "the answer at last" }] },
+      );
+    });
+
+    const result = await buildExecutor(create, fakeMcp(), { maxToolTurns: 1 }).run("q");
+
+    expect(result.text).toBe("the answer at last");
+    expect(result.stopReason).toBe("end_turn");
+    expect(create).toHaveBeenCalledTimes(4);
+  });
+
   it("keeps a partial answer on max_tokens and flags it as truncated", async () => {
     const logger = makeLogger();
     const create = vi.fn().mockResolvedValue({
