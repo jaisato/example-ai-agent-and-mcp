@@ -3,6 +3,7 @@ import { McpError } from "@modelcontextprotocol/sdk/types.js";
 import type { Logger } from "../shared/logger.js";
 import { McpUnavailableError, type McpToolDescriptor, type ToolProvider } from "./mcp-client.js";
 import {
+  MAX_POOL_TOOLS,
   MAX_SERVERS,
   McpServersConfigError,
   McpToolPool,
@@ -133,6 +134,44 @@ describe("McpToolPool", () => {
     // Two servers may name a tool the same thing; the prefix is what keeps them
     // apart, and the descriptions are untouched.
     expect(tools.find((t) => t.name === "tickets__search")?.description).toBe("search description");
+  });
+
+  /**
+   * Each client bounds its own answer, and MAX_SERVERS of them still add up:
+   * the sum is what travels in a model request, and a configuration whose
+   * catalogue does not fit answers nothing at all. Cut in configuration order,
+   * so which tools survive is the operator's ordering and not a race between
+   * servers.
+   */
+  it("cuts the combined catalogue to what one request will carry", async () => {
+    const many = (prefix: string, count: number) =>
+      fakeServer(Array.from({ length: count }, (_, i) => `${prefix}_${i}`));
+    const { pool, logger } = makePool({
+      first: many("a", 200),
+      second: many("b", 200),
+    });
+
+    const tools = await pool.listTools();
+
+    // In configuration order, so the cut falls at the end and not at random:
+    // the whole first server, then as much of the second as still fits.
+    expect(tools).toHaveLength(MAX_POOL_TOOLS);
+    expect(tools[0]?.name).toBe("first__a_0");
+    expect(tools[199]?.name).toBe("first__a_199");
+    expect(tools[200]?.name).toBe("second__b_0");
+    expect(tools.at(-1)?.name).toBe(`second__b_${MAX_POOL_TOOLS - 200 - 1}`);
+    expect(logger.warn).toHaveBeenCalledWith(
+      expect.objectContaining({ offered: 400 }),
+      expect.stringContaining("more tools than one request will carry"),
+    );
+  });
+
+  /** A catalogue that fits is handed over whole, warning about nothing. */
+  it("leaves a catalogue inside the budget alone", async () => {
+    const { pool, logger } = makePool({ kb: fakeServer(["kb_search", "kb_add"]) });
+
+    expect(await pool.listTools()).toHaveLength(2);
+    expect(logger.warn).not.toHaveBeenCalled();
   });
 
   it("routes a call to the server named by the prefix, under the tool's own name", async () => {

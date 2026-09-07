@@ -28,6 +28,7 @@ import {
   DEFAULT_MAX_NOTE_CHARS,
   DEFAULT_MAX_NOTES,
   KnowledgeBase,
+  MAX_NOTE_ID_CHARS,
   NoteNotFound,
   type Note,
 } from "./store.js";
@@ -104,7 +105,7 @@ function noteFor(kb: KnowledgeBase, matched: string): Note | undefined {
 const noteId = z
   .string()
   .min(1)
-  .max(100)
+  .max(MAX_NOTE_ID_CHARS)
   .describe("The note's id, as returned by kb_add or kb_list.");
 
 /**

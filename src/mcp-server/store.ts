@@ -13,6 +13,16 @@ export interface Note {
 
 /** Shape persisted on disk. Validated on load so a corrupt file can't crash us. */
 /**
+ * Longest id a note may carry, in the file and at every tool that takes one.
+ *
+ * Shared so the two cannot drift: bounded here at 200 and accepted at 100 by
+ * the tools, an imported note between the two was listed and readable as a
+ * resource and could not be fetched, edited or deleted by the id that listing
+ * gave - reachable and unmanageable at once.
+ */
+export const MAX_NOTE_ID_CHARS = 200;
+
+/**
  * The fields the size cap does not measure are bounded here instead.
  *
  * noteSize() weighs the title, the body and the text of the tags, because
@@ -25,7 +35,7 @@ export interface Note {
  * id, so the file is refused rather than half-served.
  */
 const NoteSchema = z.object({
-  id: z.string().min(1).max(200),
+  id: z.string().min(1).max(MAX_NOTE_ID_CHARS),
   title: z.string(),
   body: z.string(),
   tags: z.array(z.string()).max(100).default([]),

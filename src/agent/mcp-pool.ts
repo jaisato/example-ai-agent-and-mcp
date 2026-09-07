@@ -17,6 +17,15 @@ export const NAMESPACE_SEPARATOR = "__";
 export const MAX_SERVERS = 10;
 
 /**
+ * How much of the combined catalogue reaches the model, across every server.
+ *
+ * Per-client bounds do not compose: each is a bound on one answer, and this is
+ * the bound on the sum, which is what actually travels in a request.
+ */
+export const MAX_POOL_TOOLS = 256;
+export const MAX_POOL_TOOL_CHARS = 300_000;
+
+/**
  * What Claude accepts as a tool name: `^[a-zA-Z0-9_-]{1,128}$`.
  *
  * A qualified name has to satisfy it, and an MCP server's own names need not:
@@ -226,7 +235,40 @@ export class McpToolPool implements ToolProvider {
         }
       }),
     );
-    return perServer.flat();
+    return this.withinBudget(perServer.flat());
+  }
+
+  /**
+   * The catalogue as it will be sent, cut to what one request can carry.
+   *
+   * Each client bounds its own answer, and MAX_SERVERS of them still add up:
+   * ten catalogues at those bounds is two thousand tools and two million
+   * characters of schema in every model request, which is a valid
+   * configuration that can answer nothing. The pool is where that total exists,
+   * so it is where it is bounded - in configuration order, so which tools
+   * survive is the operator's ordering rather than whichever server answered
+   * first.
+   */
+  private withinBudget(tools: McpToolDescriptor[]): McpToolDescriptor[] {
+    const kept: McpToolDescriptor[] = [];
+    let chars = 0;
+
+    for (const tool of tools) {
+      chars += JSON.stringify(tool).length;
+
+      if (kept.length >= MAX_POOL_TOOLS || chars > MAX_POOL_TOOL_CHARS) {
+        this.logger.warn(
+          { advertised: kept.length, offered: tools.length, chars },
+          "more tools than one request will carry; the catalogue is cut to what fits",
+        );
+
+        return kept;
+      }
+
+      kept.push(tool);
+    }
+
+    return kept;
   }
 
   /** Routes `server__tool` to that server, calling it by its own name. */

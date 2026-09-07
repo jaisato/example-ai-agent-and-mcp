@@ -14,7 +14,7 @@ import {
   MAX_LISTED_TEXT,
   noteUri,
 } from "./index.js";
-import { DEFAULT_MAX_NOTE_CHARS, KnowledgeBase } from "./store.js";
+import { DEFAULT_MAX_NOTE_CHARS, KnowledgeBase, MAX_NOTE_ID_CHARS } from "./store.js";
 import { collectText } from "../agent/mcp-client.js";
 
 let dir: string;
@@ -435,6 +435,31 @@ describe("kb://notes resources", () => {
     expect(contents).toHaveLength(1);
     const content = contents[0];
     expect(content && "text" in content ? content.text : "").toContain("Restart pod-foo");
+  });
+
+  /**
+   * A note the store accepts has to be reachable by the tools as well. The two
+   * bounds were written apart - 200 in the file, 100 at the tools - so an
+   * imported note between them was listed and readable as a resource and could
+   * not be fetched, edited or deleted by the id that listing handed out.
+   */
+  it("takes an id as long as the store will hold at the tools too", async () => {
+    const path = join(dir, "kb.json");
+    const id = "n".repeat(MAX_NOTE_ID_CHARS);
+    await writeFile(
+      path,
+      JSON.stringify({
+        notes: [
+          { id, title: "Runbook", body: "Restart pod-foo", tags: [], createdAt: "2024-01-01" },
+        ],
+      }),
+    );
+    const client = await connect(createKbServer(await KnowledgeBase.open(path)));
+
+    const got = await callText(client, "kb_get", { id });
+
+    expect(got.isError).toBe(false);
+    expect(got.text).toContain("Restart pod-foo");
   });
 
   it("fails a URI that names no note", async () => {

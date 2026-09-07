@@ -1238,6 +1238,24 @@ describe("tasks evicted while in flight", () => {
     expect(executor.run).not.toHaveBeenCalled();
   });
 
+  /**
+   * And the streaming path, where the same write sits behind an open stream.
+   * Outside the failure handling it left through the `finally` that closes the
+   * SSE: the task stayed in `submitted` - active, so never swept - and the
+   * client, already told a task had started, was never told how it ended.
+   */
+  it("ends the stream with a failure when the store refused the first status write", async () => {
+    const { tasks, created } = storeThatCannotStart();
+    const url = await listen(makeApp({ tasks }).app);
+
+    const events = await collectStream(url, streamMessage());
+
+    const last = results(events).at(-1);
+    expect(last).toMatchObject({ kind: "status-update", final: true });
+    expect(last).toHaveProperty("status.state", "failed");
+    expect(tasks.get(created[0]!)?.status.state).toBe("failed");
+  });
+
   /** A store that cannot write at all has nothing left to answer with. */
   it("still reports an internal error when even the failure cannot be recorded", async () => {
     const { tasks } = storeThatCannotWrite();

@@ -802,8 +802,21 @@ async function handleMessageStream(
   };
 
   try {
-    const working = ctx.tasks.setStatus(task.id, "working");
-    emit(statusUpdate(working, false));
+    let working: Task;
+    try {
+      working = ctx.tasks.setStatus(task.id, "working");
+      emit(statusUpdate(working, false));
+    } catch (err) {
+      // The same second trip to the store the non-streaming path guards, and
+      // the same outcome without a guard: the task stays in `submitted`, an
+      // active state retention never sweeps, and here the exception would have
+      // left through the finally below - closing the stream on a client that
+      // was told a task had started and never told how it ended. The stream is
+      // open, so it hears about it the way it hears about any other failure.
+      endWith(err);
+
+      return;
+    }
 
     const artifactId = randomUUID();
     let appendNext = false;
