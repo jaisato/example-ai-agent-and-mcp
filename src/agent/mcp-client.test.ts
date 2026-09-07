@@ -518,6 +518,30 @@ describe("McpToolClient", () => {
     expect((failure as Error).message).toBe("bad input");
   });
 
+  it("cuts an oversized tool result and says it cut it", async () => {
+    const huge = "x".repeat(250_000);
+    const client = fakeClient({
+      callTool: vi
+        .fn()
+        .mockResolvedValueOnce({ content: [{ type: "text", text: huge }] })
+        .mockResolvedValueOnce({ isError: true, content: [{ type: "text", text: huge }] }),
+    });
+    const { mcp } = makeMcp({ clients: [client] });
+    await mcp.start();
+
+    // The whole thing would go into the next model request and stay in the
+    // task's artifact; the marker is what stops the model reading half a
+    // document as a whole one.
+    const out = await mcp.callTool("kb_search", { query: "x" });
+    expect(out.length).toBeLessThan(huge.length);
+    expect(out.startsWith("x".repeat(100_000))).toBe(true);
+    expect(out).toContain("truncated: the tool returned 250000 characters");
+
+    const failure: unknown = await mcp.callTool("kb_add", {}).catch((e: unknown) => e);
+    expect((failure as Error).message.length).toBeLessThan(huge.length);
+    expect((failure as Error).message).toContain("truncated");
+  });
+
   it("names a tool failure with no text at all", async () => {
     const client = fakeClient({
       callTool: vi.fn().mockResolvedValue({ isError: true, content: [] }),

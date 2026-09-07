@@ -465,6 +465,47 @@ describe("AgentExecutor.run", () => {
     // The resumed call ends with the paused assistant turn; no user message was added.
     expect(rolesPerCall).toEqual([["user"], ["user", "assistant"]]);
   });
+
+  it("does not spend the tool budget on pauses", async () => {
+    // Two pauses, then a tool round, then a pause, then a tool round, then the
+    // answer - with a budget of three rounds. Counted together, the six calls
+    // would have overrun a budget of three long before the second tool ran, and
+    // the run would have ended on the forced answer with its tools taken away;
+    // counted apart, two of the three rounds were used and the answer is the
+    // model's own, made with its tools still in hand.
+    const stops = [
+      "pause_turn",
+      "pause_turn",
+      "tool_use",
+      "pause_turn",
+      "tool_use",
+      "end_turn",
+    ] as const;
+    const sent: Record<string, unknown>[] = [];
+    let call = 0;
+    const create = vi.fn((params: Record<string, unknown>) => {
+      sent.push(params);
+      const stop = stops[call++];
+      return Promise.resolve(
+        stop === "tool_use"
+          ? {
+              stop_reason: "tool_use",
+              content: [{ type: "tool_use", id: `t${call}`, name: "kb_search", input: {} }],
+            }
+          : { stop_reason: stop, content: [{ type: "text", text: "answer" }] },
+      );
+    });
+    const mcp = fakeMcp();
+
+    const result = await buildExecutor(create, mcp, { maxToolTurns: 3 }).run("q");
+
+    expect(result.text).toBe("answer");
+    expect(result.stopReason).toBe("end_turn");
+    expect(mcp.callTool).toHaveBeenCalledTimes(2);
+    // Six calls: every stop above, and no forced final one after them.
+    expect(sent).toHaveLength(6);
+    expect(sent.every((params) => !("tool_choice" in params))).toBe(true);
+  });
 });
 
 describe("AgentExecutor stop reasons", () => {

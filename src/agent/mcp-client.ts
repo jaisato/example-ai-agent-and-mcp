@@ -242,8 +242,9 @@ export class McpToolClient implements ToolProvider {
     const result = await this.expectConnected().callTool({ name, arguments: args }, undefined, {
       signal: options.signal,
     });
-    if (result.isError) throw new McpToolFailed(name, describeResult(result));
-    return describeResult(result) || "(empty tool response)";
+    const described = withinResultBudget(describeResult(result));
+    if (result.isError) throw new McpToolFailed(name, described);
+    return described || "(empty tool response)";
   }
 
   /**
@@ -435,6 +436,30 @@ const MAX_TOOL_PAGES = 50;
  */
 const MAX_TOOLS = 200;
 const MAX_TOOL_LIST_CHARS = 200_000;
+
+/**
+ * How much of one tool result travels on, for the same reason as the list.
+ *
+ * A single valid answer can approach the stdio transport's multi-megabyte
+ * frame, and this one goes into the next model request *and* stays in the
+ * task's artifact for as long as the task is kept: one such result overruns
+ * the model's context and fails the run, and a handful of them cost tens of
+ * megabytes of retained memory each. Cut rather than refused, because most of
+ * a large answer is usually the answer - and cut with a marker, so the model
+ * reads a truncated document as truncated instead of taking half a JSON object
+ * for the whole of one. MCP_SERVERS points at arbitrary external children, so
+ * this is not a bound the servers can be trusted to keep themselves.
+ */
+const MAX_TOOL_RESULT_CHARS = 100_000;
+
+function withinResultBudget(text: string): string {
+  if (text.length <= MAX_TOOL_RESULT_CHARS) return text;
+
+  return (
+    text.slice(0, MAX_TOOL_RESULT_CHARS) +
+    `\n[truncated: the tool returned ${text.length} characters and the first ${MAX_TOOL_RESULT_CHARS} are shown]`
+  );
+}
 
 /**
  * A tool result as the model should read it.

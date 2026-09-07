@@ -257,7 +257,19 @@ export class AgentExecutor {
     const toolCalls: ToolCallRecord[] = [];
     const usage = emptyUsage();
 
-    for (let turn = 0; turn < this.maxToolTurns; turn++) {
+    // Rounds of tool use, which is what the budget counts, and the turn number
+    // the events carry, which counts every call. They used to be one number,
+    // and a pause spent a round on work the agent had not done: enough
+    // consecutive pauses pushed the run out of the loop and into the forced
+    // final answer, which has tool_choice "none" - so a turn that resumed and
+    // then needed the knowledge base could not reach it, having spent its
+    // budget waiting. What bounds a run that keeps pausing is the run deadline
+    // every call already carries, which is a bound in the dimension the pauses
+    // are actually in.
+    let rounds = 0;
+    let turn = 0;
+
+    for (; rounds < this.maxToolTurns; turn++) {
       signal.throwIfAborted();
       onEvent?.({ type: "turn_start", turn });
       const response = await this.create({ tools, messages }, signal, onEvent);
@@ -287,6 +299,7 @@ export class AgentExecutor {
         toolResults.push(await this.invoke(use, toolCalls, signal, log, onEvent));
       }
       messages.push({ role: "user", content: toolResults });
+      rounds++;
     }
 
     // Tool budget exhausted. Rather than failing the task, make one more call
@@ -294,7 +307,7 @@ export class AgentExecutor {
     // message history contains tool_use/tool_result blocks) but disallows tool
     // use via tool_choice "none", so Claude must produce a final text answer.
     log.warn({ turns: this.maxToolTurns }, "tool-use budget exhausted; forcing a final answer");
-    onEvent?.({ type: "turn_start", turn: this.maxToolTurns });
+    onEvent?.({ type: "turn_start", turn });
     const final = await this.create(
       { tools, messages, tool_choice: { type: "none" } },
       signal,
@@ -411,9 +424,16 @@ export class AgentExecutor {
           "model declined the request",
         );
         return { text: text || REFUSAL_FALLBACK, toolCalls, usage, stopReason, truncated: false };
+      case "pause_turn":
+        // Only the forced final call can land here now, and that one has tools
+        // switched off - so a pause on it is the API saying the turn is still
+        // running with nothing left that could resume it. Whatever text came
+        // with it is a part of an answer, and it is said so rather than
+        // reported as an ordinary end.
+        log.warn({ stop_reason: stopReason }, "the final turn came back paused");
+        return { text: text || NO_ANSWER_FALLBACK, toolCalls, usage, stopReason, truncated: false };
       default:
-        // end_turn, stop_sequence, a pause_turn that outlived the budget, or
-        // a tool_use stop with nothing to execute.
+        // end_turn, stop_sequence, or a tool_use stop with nothing to execute.
         return { text: text || NO_ANSWER_FALLBACK, toolCalls, usage, stopReason, truncated: false };
     }
   }
