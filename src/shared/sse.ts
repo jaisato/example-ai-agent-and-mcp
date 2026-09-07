@@ -13,11 +13,21 @@
  * produced no line at all: the whole stream accumulated in the buffer and came
  * out at the end as one malformed payload rather than as its events. The
  * bundled server emits LF, which is why nothing here noticed.
+ *
+ * Both accumulators are bounded, because neither empties on its own: a line
+ * grows until a terminator arrives and an event grows until a blank line does,
+ * and an agent that never sends either - broken, or hostile, and `--agent`
+ * points wherever the caller says - keeps the connection alive by the very
+ * bytes that fill the heap. The stream deadline does not save the process:
+ * receiving is what resets it. So a line or an event past its cap ends the
+ * stream with an error, which the client reports and exits on, rather than
+ * with an out-of-memory kill.
  */
 export async function* parseSseEvents(body: AsyncIterable<Uint8Array>): AsyncGenerator<string> {
   const decoder = new TextDecoder();
   let buffer = "";
   let data: string[] = [];
+  let eventChars = 0;
 
   /** Consumes one line; returns the event it completed, if it completed one. */
   const take = (line: string): string | null => {
@@ -26,6 +36,7 @@ export async function* parseSseEvents(body: AsyncIterable<Uint8Array>): AsyncGen
 
       const event = data.join("\n");
       data = [];
+      eventChars = 0;
       return event;
     }
 
@@ -34,7 +45,17 @@ export async function* parseSseEvents(body: AsyncIterable<Uint8Array>): AsyncGen
       const field = colon === -1 ? line : line.slice(0, colon);
       let value = colon === -1 ? "" : line.slice(colon + 1);
       if (value.startsWith(" ")) value = value.slice(1);
-      if (field === "data") data.push(value);
+      if (field === "data") {
+        eventChars += value.length + 1;
+
+        if (eventChars > MAX_EVENT_CHARS) {
+          throw new SseLimitExceeded(
+            `event exceeds ${MAX_EVENT_CHARS} characters with no blank line to end it`,
+          );
+        }
+
+        data.push(value);
+      }
     }
 
     return null;
@@ -42,6 +63,10 @@ export async function* parseSseEvents(body: AsyncIterable<Uint8Array>): AsyncGen
 
   for await (const chunk of body) {
     buffer += decoder.decode(chunk, { stream: true });
+
+    if (buffer.length > MAX_LINE_CHARS) {
+      throw new SseLimitExceeded(`line exceeds ${MAX_LINE_CHARS} characters with no terminator`);
+    }
 
     for (let split = nextLine(buffer, false); split !== null; split = nextLine(buffer, false)) {
       buffer = split[1];
@@ -64,6 +89,27 @@ export async function* parseSseEvents(body: AsyncIterable<Uint8Array>): AsyncGen
   // Whatever is left has no terminator at all.
   if (buffer !== "") take(buffer);
   if (data.length > 0) yield data.join("\n");
+}
+
+/**
+ * How long one line may get before its terminator arrives, in characters.
+ *
+ * An A2A event is a JSON envelope on a single `data:` line, so the line cap is
+ * what actually bounds an event of one line; the other cap catches an event
+ * spread over many. Generous - an artifact of a megabyte is a strange thing to
+ * send and not a wrong one - and finite, which is the point.
+ */
+const MAX_LINE_CHARS = 1_000_000;
+
+/** How much `data:` one event may carry before a blank line ends it. */
+const MAX_EVENT_CHARS = 4_000_000;
+
+/** A stream that would have to be buffered past what this client will hold. */
+export class SseLimitExceeded extends Error {
+  constructor(what: string) {
+    super(`the agent's event stream is malformed: ${what}`);
+    this.name = "SseLimitExceeded";
+  }
 }
 
 const LINE_BREAK = /\r\n|[\r\n]/;

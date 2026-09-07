@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { parseSseEvents } from "./sse.js";
+import { parseSseEvents, SseLimitExceeded } from "./sse.js";
 
 async function* chunks(...pieces: string[]): AsyncGenerator<Uint8Array> {
   const encoder = new TextEncoder();
@@ -65,5 +65,40 @@ describe("parseSseEvents", () => {
       yield encoded.slice(cut);
     }
     expect(await collect(split())).toEqual(["héllo"]);
+  });
+
+  /**
+   * Neither accumulator empties on its own: a line grows until a terminator
+   * arrives and an event grows until a blank line does. An agent that sends
+   * neither keeps the connection alive with the very bytes that fill the heap,
+   * so the stream deadline never fires - receiving is what resets it - and the
+   * process dies of memory instead of reporting a broken stream.
+   */
+  it("refuses a line that never ends", async () => {
+    // Finite here only so a parser without the cap fails this test instead of
+    // running until the box gives out: 1.5 M characters of one line.
+    async function* endless() {
+      for (let i = 0; i < 15; i++) yield new TextEncoder().encode("data: " + "x".repeat(100_000));
+    }
+
+    await expect(collect(endless())).rejects.toBeInstanceOf(SseLimitExceeded);
+  });
+
+  it("refuses an event that never ends", async () => {
+    // Terminated lines, so the line cap is not what stops this: what is
+    // missing is the blank line that would flush them.
+    async function* endlessEvent() {
+      for (let i = 0; i < 45; i++) {
+        yield new TextEncoder().encode("data: " + "x".repeat(100_000) + "\n");
+      }
+    }
+
+    await expect(collect(endlessEvent())).rejects.toBeInstanceOf(SseLimitExceeded);
+  });
+
+  it("lets a large but finite event through", async () => {
+    const payload = "x".repeat(500_000);
+
+    await expect(collect(chunks(`data: ${payload}\n\n`))).resolves.toEqual([payload]);
   });
 });
