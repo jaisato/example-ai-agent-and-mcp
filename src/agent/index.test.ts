@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { EventEmitter } from "node:events";
 import { createServer, type Server } from "node:http";
-import type { Express } from "express";
+import express, { type Express } from "express";
 import request from "supertest";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -11,6 +11,7 @@ import {
   ConfigError,
   createTaskStore,
   DEFAULT_TASK_STORE_PATH,
+  listen,
   readiness,
   securityFromEnv,
   startAgent,
@@ -81,6 +82,26 @@ describe("startAgent", () => {
     running.push(agent);
     return { agent, logger, signals, exit, mcp };
   }
+
+  /**
+   * And an error the running server emits reaches the log.
+   *
+   * It had no listener of its own before, and what that cost depended on who
+   * bound the port. Under the real listen() the startup listener was still
+   * attached, calling reject() on a promise that had settled - which does
+   * nothing, while being enough of a listener that Node did not raise the
+   * error either, so the failure existed nowhere at all. Under an injected
+   * listen(), which never attached one, the same event took the process down.
+   * Neither is the server telling anyone what happened.
+   */
+  it("reports an error the server emits after it has bound", async () => {
+    const { agent, logger } = await boot(BASE_ENV);
+    const err = new Error("EMFILE: too many open files");
+
+    agent.server.emit("error", err);
+
+    expect(logger.error).toHaveBeenCalledWith({ err }, "HTTP server error");
+  });
 
   it("boots against injected dependencies and serves the A2A surface", async () => {
     const { agent, logger, mcp } = await boot({ ...BASE_ENV, A2A_AUTH_TOKEN: "s3cret" });
@@ -390,5 +411,37 @@ describe("readiness", () => {
       callTool: vi.fn(),
     };
     expect(readiness(provider)).toEqual({ ready: false, reason: "MCP server not connected" });
+  });
+});
+
+describe("listen", () => {
+  /**
+   * The rejecting listener is a startup one, and it has to go when startup is
+   * over. Left attached it made an error a running server emits disappear
+   * twice over: reject() on a settled promise does nothing, and Node, seeing
+   * that `error` had a listener, does not raise it either.
+   */
+  it("stops watching for a bind failure once it has bound", async () => {
+    const app = express();
+    const server = await listen(app, 0);
+
+    try {
+      expect(server.listenerCount("error")).toBe(0);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  /** And what a bind failure does is still reject, with the bind's own error. */
+  it("rejects with the error when the port cannot be bound", async () => {
+    const taken = await listen(express(), 0);
+    const address = taken.address();
+    const port = typeof address === "object" && address !== null ? address.port : 0;
+
+    try {
+      await expect(listen(express(), port)).rejects.toMatchObject({ code: "EADDRINUSE" });
+    } finally {
+      await new Promise<void>((resolve) => taken.close(() => resolve()));
+    }
   });
 });

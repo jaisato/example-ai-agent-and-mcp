@@ -118,6 +118,13 @@ export async function startAgent(deps: AgentDeps = {}): Promise<RunningAgent> {
       readiness: () => readiness(mcp),
     });
     const server = await (deps.listen ?? listen)(app, port);
+    // The bind is done, and whatever the server emits now is a running
+    // server's problem rather than a failure to start. It needs a listener of
+    // its own either way: without one Node takes the process down on an
+    // `error` event, and the startup one - which is removed above, and in any
+    // injected listen() was never there - would have swallowed it into a
+    // promise that had already settled.
+    server.on("error", (err: Error) => logger.error({ err }, "HTTP server error"));
     logger.info(
       {
         port: boundPort(server) ?? port,
@@ -267,12 +274,28 @@ export function readiness(mcp: ToolProvider): ReturnType<ReadinessProbe> {
   return { ready: false, reason, ...(details ? { details } : {}) };
 }
 
-/** `app.listen` as a promise that rejects on bind errors (EADDRINUSE, EACCES) instead of crashing later. */
-function listen(app: Express, port: number): Promise<Server> {
+/**
+ * `app.listen` as a promise that rejects on bind errors (EADDRINUSE, EACCES)
+ * instead of crashing later.
+ *
+ * The rejecting listener is taken off once the bind succeeds, because from
+ * there on it is worse than nothing: an error a running server emits would call
+ * reject() on a promise that settled long ago - which does nothing at all - and
+ * Node, seeing that `error` had a listener, would not raise it either. The
+ * failure would simply not exist. What replaces it is attached by the caller,
+ * which has the logger, and which is also the one place an injected listen()
+ * passes through.
+ */
+export function listen(app: Express, port: number): Promise<Server> {
   return new Promise((resolve, reject) => {
     const server = app.listen(port);
-    server.once("listening", () => resolve(server));
-    server.once("error", reject);
+    const failedToBind = (err: Error): void => reject(err);
+
+    server.once("listening", () => {
+      server.removeListener("error", failedToBind);
+      resolve(server);
+    });
+    server.once("error", failedToBind);
   });
 }
 
