@@ -160,6 +160,24 @@ describe("createKbServer", () => {
     expect(huge.text).toMatch(/body/);
   });
 
+  /**
+   * Left to throw, whatever the store raised became the tool's error text - a
+   * write error carries the knowledge base's path, and the model reads tool
+   * errors and repeats them. The other two writes already answered through
+   * failure(); this one did not.
+   */
+  it("reports a failed add without naming the file", async () => {
+    const kb = await KnowledgeBase.open();
+    vi.spyOn(kb, "add").mockRejectedValue(new Error("EACCES: /srv/secret/kb.json"));
+    const client = await connect(createKbServer(kb));
+
+    const res = await callText(client, "kb_add", { title: "x", body: "y" });
+
+    expect(res.isError).toBe(true);
+    expect(res.text).toBe("The knowledge base could not be written.");
+    expect(res.text).not.toContain("/srv");
+  });
+
   it("surfaces the store's own caps as tool errors", async () => {
     const kb = await KnowledgeBase.open(undefined, { maxNotes: 3 });
     const client = await connect(createKbServer(kb));

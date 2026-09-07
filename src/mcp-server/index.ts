@@ -128,10 +128,22 @@ export function createKbServer(
       annotations: { readOnlyHint: false, idempotentHint: false },
     },
     async ({ title, body, tags }) => {
-      const note = await kb.add({ title, body, tags });
-      return {
-        content: [{ type: "text", text: `Stored note ${note.id} ("${note.title}").` }],
-      };
+      // Through failure(), like the other two writes. Left to throw, whatever
+      // the store raised became the tool's error text: an ENOENT or EACCES
+      // from the write carries the knowledge base's path, and the model reads
+      // tool errors and repeats them, so the agent's own filesystem layout
+      // reached the caller over a note it could not save. failure() answers
+      // with the store's own message for the two cases the caller can act on
+      // - too large, full - and one sentence for everything else.
+      try {
+        const note = await kb.add({ title, body, tags });
+
+        return {
+          content: [{ type: "text", text: `Stored note ${note.id} ("${note.title}").` }],
+        };
+      } catch (err) {
+        return failure(err);
+      }
     },
   );
 

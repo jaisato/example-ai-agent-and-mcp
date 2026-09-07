@@ -104,6 +104,14 @@ const DEFAULT_STOP_TIMEOUT_MS = 5_000;
 export class McpToolClient implements ToolProvider {
   private connection?: { client: Client; transport: StdioClientTransport };
   private toolsCache?: McpToolDescriptor[];
+  /**
+   * Bumped whenever the tool list this client holds stops being the server's:
+   * a list_changed notification, a connection closing, a stop. A listing in
+   * flight carries the number it started on and caches only if it still
+   * matches, so an invalidation that lands mid-listing is not undone by the
+   * answer that was already on the wire.
+   */
+  private toolsGeneration = 0;
   private healthy = false;
   private stopped = false;
   private reconnectTimer?: NodeJS.Timeout;
@@ -153,6 +161,7 @@ export class McpToolClient implements ToolProvider {
   async listTools(options: McpCallOptions = {}): Promise<McpToolDescriptor[]> {
     if (this.toolsCache) return this.toolsCache;
     const client = this.expectConnected();
+    const generation = this.toolsGeneration;
     const tools: McpToolDescriptor[] = [];
     let cursor: string | undefined;
     let complete = false;
@@ -190,6 +199,19 @@ export class McpToolClient implements ToolProvider {
       return tools;
     }
 
+    // The list has to still be the one this client is holding out for. A
+    // list_changed notification arriving while the pages were being read
+    // cleared a cache that was already empty, and this line then wrote the
+    // pre-change list back into it - so the invalidation was undone by the
+    // answer it was meant to invalidate, and the stale list stood for the life
+    // of the connection. Same for a connection that closed and came back
+    // underneath: those tools are another server's.
+    if (this.toolsGeneration !== generation || this.connection?.client !== client) {
+      this.logger.info("the MCP tool list changed while it was being read; it will be read again");
+
+      return tools;
+    }
+
     this.toolsCache = tools;
     return this.toolsCache;
   }
@@ -220,7 +242,7 @@ export class McpToolClient implements ToolProvider {
     const conn = this.connection;
     this.connection = undefined;
     this.healthy = false;
-    this.toolsCache = undefined;
+    this.forgetTools();
     if (!conn) return;
 
     const pid = conn.transport.pid;
@@ -271,7 +293,7 @@ export class McpToolClient implements ToolProvider {
     // next turn that actually needs the list.
     client.setNotificationHandler(ToolListChangedNotificationSchema, () => {
       if (this.connection?.client !== client) return;
-      this.toolsCache = undefined;
+      this.forgetTools();
       this.logger.info("MCP server changed its tool list; it will be read again");
     });
     await client.connect(transport);
@@ -292,12 +314,21 @@ export class McpToolClient implements ToolProvider {
     this.logger.info({ pid: transport.pid }, "MCP client connected");
   }
 
+  /**
+   * Drops the cached tool list and marks every listing in flight as reading a
+   * list that is no longer this client's.
+   */
+  private forgetTools(): void {
+    this.toolsCache = undefined;
+    this.toolsGeneration++;
+  }
+
   private onConnectionClosed(client: Client): void {
     // A connection we already replaced, or closed ourselves in stop().
     if (this.connection?.client !== client) return;
     this.connection = undefined;
     this.healthy = false;
-    this.toolsCache = undefined;
+    this.forgetTools();
     if (this.stopped) return;
     this.logger.error("MCP server connection closed unexpectedly");
     this.scheduleReconnect();

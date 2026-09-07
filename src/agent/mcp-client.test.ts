@@ -368,6 +368,41 @@ describe("McpToolClient", () => {
     );
   });
 
+  /**
+   * The notification lands while the listing is on the wire. It cleared a
+   * cache that was already empty, and the answer already in flight then wrote
+   * the pre-change list into it - so the invalidation was undone by the very
+   * read it was meant to invalidate, and the stale list stood for the life of
+   * the connection.
+   */
+  it("does not cache a tool list the server changed while it was being read", async () => {
+    let changed = () => {};
+    const client = fakeClient({
+      listTools: vi
+        .fn()
+        .mockImplementationOnce(async () => {
+          changed();
+
+          return { tools: [{ name: "one" }] };
+        })
+        .mockResolvedValue({ tools: [{ name: "one" }, { name: "two" }] }),
+    });
+    const { mcp, logger } = makeMcp({ clients: [client] });
+
+    await mcp.start();
+    changed = () => client.notifyToolsChanged();
+
+    // What was read is still answered - it is a moment old, not wrong.
+    expect((await mcp.listTools()).map((t) => t.name)).toEqual(["one"]);
+    expect(logger.info).toHaveBeenCalledWith(
+      "the MCP tool list changed while it was being read; it will be read again",
+    );
+
+    // But it was not kept, so the next turn sees the server's list.
+    expect((await mcp.listTools()).map((t) => t.name)).toEqual(["one", "two"]);
+    expect(client.listTools).toHaveBeenCalledTimes(2);
+  });
+
   /** A notification from a connection already replaced says nothing about this one. */
   it("ignores a tool-list notification from a connection it has moved on from", async () => {
     const first = fakeClient();
