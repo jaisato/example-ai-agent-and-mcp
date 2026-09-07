@@ -1378,6 +1378,27 @@ describe("rate limiting (flag-gated)", () => {
     expect(next.status).toBe(429);
   });
 
+  /**
+   * The headers are the caller's copy of the count, and they were written by
+   * the middleware from its single hit - before the batch was even parsed. A
+   * batch of three against a limit of three therefore went out saying two
+   * requests were still available, and the very next one was rejected.
+   */
+  it("tells the caller what a batch actually spent", async () => {
+    const { app } = makeApp({ security: { rateLimit: { windowMs: 60_000, limit: 4 } } });
+
+    const batch = await request(app)
+      .post("/")
+      .send([sendMessage("one"), sendMessage("two"), sendMessage("three")]);
+
+    expect(batch.status).toBe(200);
+    expect(batch.headers["ratelimit-remaining"]).toBe("1");
+
+    const next = await request(app).post("/").send(sendMessage());
+    expect(next.status).toBe(200);
+    expect(next.headers["ratelimit-remaining"]).toBe("0");
+  });
+
   it("refuses a batch that does not fit rather than running part of it", async () => {
     const { app, executor } = makeApp({ security: { rateLimit: { windowMs: 60_000, limit: 2 } } });
 
@@ -1388,6 +1409,10 @@ describe("rate limiting (flag-gated)", () => {
     expect(batch.status).toBe(429);
     expect(batch.body.error.code).toBe(-32000);
     expect(executor.run).not.toHaveBeenCalled();
+    // This 429 never reaches the limiter's own handler, which is what sets
+    // Retry-After: without it the caller was told to go away with no idea
+    // when a batch this size would fit.
+    expect(batch.headers["retry-after"]).toBeDefined();
   });
 
   it("applies the configured trust proxy setting", () => {

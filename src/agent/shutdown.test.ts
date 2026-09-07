@@ -203,6 +203,79 @@ describe("createShutdown", () => {
     expect((await outcome).answered).toBe(false);
   });
 
+  /**
+   * Node does not take a spawned child down with its parent, so a `process.exit`
+   * here left an MCP server command that does not quit on EOF running for as
+   * long as the machine did. Inside a container that kills the process group
+   * nobody notices; run directly, that is a process nothing ever reaps.
+   */
+  it("stops the MCP child before the forced exit, not after it", async () => {
+    const { server, base, run } = await liveServer();
+    servers.push(server);
+    const order: string[] = [];
+    const exit = vi.fn(() => {
+      order.push("exit");
+    });
+    const stop = vi.fn(() => {
+      order.push("stop");
+      return Promise.resolve();
+    });
+
+    const outcome = fetch(`${base}/`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: RPC_BODY,
+    }).then(
+      () => ({ answered: true as const }),
+      (err: unknown) => ({ answered: false as const, err }),
+    );
+    await vi.waitFor(() => expect(run).toHaveBeenCalled());
+
+    void createShutdown({
+      server,
+      mcp: { stop },
+      logger: makeLogger(),
+      timeoutMs: 50,
+      exit,
+    })("SIGTERM");
+
+    await vi.waitFor(() => expect(exit).toHaveBeenCalledWith(1));
+    // Twice, sometimes: cutting the connections lets the graceful path finish
+    // too, and it stops the child on its way past. stop() is idempotent, so
+    // what matters is that one of them came before the exit.
+    expect(stop).toHaveBeenCalled();
+    expect(order.indexOf("stop")).toBeLessThan(order.indexOf("exit"));
+    expect((await outcome).answered).toBe(false);
+  });
+
+  /** And it is still bounded: a child that will not go does not hold the exit. */
+  it("exits anyway when the MCP child will not stop", async () => {
+    const { server, base, run } = await liveServer();
+    servers.push(server);
+    const exit = vi.fn();
+
+    const outcome = fetch(`${base}/`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: RPC_BODY,
+    }).then(
+      () => ({ answered: true as const }),
+      (err: unknown) => ({ answered: false as const, err }),
+    );
+    await vi.waitFor(() => expect(run).toHaveBeenCalled());
+
+    void createShutdown({
+      server,
+      mcp: { stop: () => new Promise<void>(() => undefined) },
+      logger: makeLogger(),
+      timeoutMs: 20,
+      exit,
+    })("SIGTERM");
+
+    await vi.waitFor(() => expect(exit).toHaveBeenCalledWith(1), { timeout: 2_000 });
+    expect((await outcome).answered).toBe(false);
+  });
+
   it("still exits 0 when stopping the MCP child fails", async () => {
     const { server } = await liveServer();
     servers.push(server);

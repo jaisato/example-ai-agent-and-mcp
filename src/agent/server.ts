@@ -244,8 +244,11 @@ export function buildServer({
     rpcMiddleware.push(
       rateLimit({
         windowMs: sec.rateLimit.windowMs,
+        // Named rather than left as `true`, which resolves to this: the draft
+        // decides which header carries `remaining`, and batchFits() below has
+        // to correct that header itself.
+        standardHeaders: "draft-6",
         limit: sec.rateLimit.limit,
-        standardHeaders: true,
         legacyHeaders: false,
         store: limiterStore,
         handler: (req, res) => {
@@ -255,23 +258,46 @@ export function buildServer({
     );
   }
 
+  /** Seconds until the window resets, as the limiter's own headers count them. */
+  function resetSeconds(state: RateLimitInfo): number {
+    const windowMs = sec.rateLimit?.windowMs ?? 0;
+    if (!(state.resetTime instanceof Date)) return Math.ceil(windowMs / 1000);
+
+    return Math.max(0, Math.ceil((state.resetTime.getTime() - Date.now()) / 1000));
+  }
+
   /**
    * Charges a batch for the calls beyond the first, and says whether it fits.
    *
    * Refused rather than merely counted: a batch that does not fit costs
    * nothing to reject and everything to run, and the caller learns the same
    * thing it would have learnt one call at a time.
+   *
+   * The headers are the caller's copy of all this, and they were written by the
+   * middleware before the batch was known - from its single hit. A batch of
+   * three against a limit of three therefore went out saying two requests were
+   * still available, and the next one was rejected; and a batch refused here
+   * never reached the limiter's own handler, so it carried no Retry-After at
+   * all. Both are put right on the way out.
    */
-  async function batchFits(req: Request, calls: number): Promise<boolean> {
+  async function batchFits(req: Request, res: Response, calls: number): Promise<boolean> {
     // The middleware puts this there when it lets the request through; without
     // a limiter there is nothing to charge and every batch fits.
     const state: RateLimitInfo | undefined = (req as AugmentedRequest).rateLimit;
     if (!limiterStore || !state) return true;
 
     const extra = calls - 1;
-    if (extra > state.remaining) return false;
+
+    if (extra > state.remaining) {
+      // Nothing was charged, so `remaining` still stands; what the caller is
+      // missing is when a batch this size would fit, which is the reset.
+      res.setHeader("Retry-After", String(resetSeconds(state)));
+      return false;
+    }
 
     for (let i = 0; i < extra; i++) await limiterStore.increment(state.key);
+
+    res.setHeader("RateLimit-Remaining", String(state.remaining - extra));
 
     return true;
   }
@@ -303,7 +329,7 @@ export function buildServer({
           res.json(rpcError(null, -32600, `Invalid Request: batch exceeds ${maxBatch} calls`));
           return;
         }
-        if (!(await batchFits(req, calls.length))) {
+        if (!(await batchFits(req, res, calls.length))) {
           res.status(429).json(rpcError(null, -32000, "Too many requests"));
           return;
         }

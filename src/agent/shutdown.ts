@@ -15,6 +15,15 @@ export interface ShutdownDeps {
 export type Shutdown = (signal: string) => Promise<void>;
 
 /**
+ * How long the hard stop still gives the MCP child before exiting anyway.
+ *
+ * Short, because this path exists precisely because something is not finishing:
+ * long enough for a child to notice its stdio close and go, and not long enough
+ * to matter next to the shutdown budget it has already overrun.
+ */
+const HARD_STOP_MCP_MS = 2000;
+
+/**
  * Graceful shutdown: stop accepting connections, let in-flight requests
  * finish, stop the MCP child, close the task store, exit 0.
  *
@@ -47,10 +56,40 @@ async function run(signal: string, deps: ShutdownDeps): Promise<void> {
     exited = true;
     exit(code);
   };
+  /**
+   * The hard stop still takes the MCP child down before it goes.
+   *
+   * Node does not terminate a spawned child when its parent exits, so a server
+   * command that outlives its stdio - anything that does not quit on EOF - was
+   * orphaned by the bare exit here and kept running for as long as the machine
+   * did. Inside a container that kills the whole process group nobody notices;
+   * run directly, that is a process nothing ever reaps.
+   *
+   * Bounded in its turn, because this path is reached exactly when something is
+   * refusing to finish, and waiting on the child would be one more thing to
+   * hang on. The exit happens either way.
+   */
+  const stopMcpThenExit = async (): Promise<void> => {
+    let giveUp: ReturnType<typeof setTimeout> | undefined;
+    const grace = new Promise<void>((resolve) => {
+      giveUp = setTimeout(resolve, Math.min(HARD_STOP_MCP_MS, timeoutMs));
+    });
+
+    await Promise.race([
+      mcp.stop().catch((err: unknown) => {
+        logger.warn({ err }, "stopping the MCP server failed");
+      }),
+      grace,
+    ]);
+
+    clearTimeout(giveUp);
+    finish(1);
+  };
+
   const hardStop = setTimeout(() => {
     logger.error({ timeoutMs }, "shutdown timed out; closing the remaining connections");
     server.closeAllConnections();
-    finish(1);
+    void stopMcpThenExit();
   }, timeoutMs);
   hardStop.unref();
 
