@@ -101,4 +101,22 @@ describe("parseSseEvents", () => {
 
     await expect(collect(chunks(`data: ${payload}\n\n`))).resolves.toEqual([payload]);
   });
+
+  /**
+   * The cap is about a line that never ends, and only what is left after the
+   * complete ones have been taken is that line. Checked before they were
+   * taken, it measured the read instead - and chunk boundaries are the
+   * network's business, so two well-formed events arriving together were
+   * refused as one line of 1.2 million characters, each of them well inside
+   * what this will hold.
+   */
+  it("takes several complete lines from one chunk, whatever they come to together", async () => {
+    const first = "a".repeat(600_000);
+    const second = "b".repeat(600_000);
+
+    await expect(collect(chunks(`data: ${first}\n\ndata: ${second}\n\n`))).resolves.toEqual([
+      first,
+      second,
+    ]);
+  });
 });

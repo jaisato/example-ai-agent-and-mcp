@@ -191,13 +191,23 @@ export class KnowledgeBase {
     }
   }
 
-  /** A store over the built-in notes, which are our own and within any cap. */
+  /**
+   * A store over the built-in notes.
+   *
+   * Capped like any other served view. The seed is our own content, but the
+   * caps are the operator's: with MCP_KB_MAX_NOTES at 1 this served all three
+   * seed notes anyway, and a file-backed store only began honouring the number
+   * at the next restart - while an in-memory one never did. Worse, the two
+   * views disagreed inside one process, since remove() rebuilds the served
+   * list through servedBy() and the caps appeared the moment a note was
+   * deleted. The whole seed stays the write set, as the whole file does.
+   */
   private static ofSeed(
     path: string | undefined,
     caps: { maxNotes: number; maxNoteChars: number },
   ): KnowledgeBase {
     const seed = seedNotes();
-    return new KnowledgeBase(path, seed, [...seed], caps);
+    return new KnowledgeBase(path, seed, servedBy(seed, caps), caps);
   }
 
   list(): Note[] {

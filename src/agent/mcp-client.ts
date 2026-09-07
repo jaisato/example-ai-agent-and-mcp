@@ -114,6 +114,8 @@ export class McpToolClient implements ToolProvider {
   private toolsGeneration = 0;
   private healthy = false;
   private stopped = false;
+  /** The connect() attempt in flight, so stop() can wait for one to finish. */
+  private connecting?: Promise<void>;
   private reconnectTimer?: NodeJS.Timeout;
   private reconnectAttempts = 0;
 
@@ -239,6 +241,15 @@ export class McpToolClient implements ToolProvider {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = undefined;
     }
+
+    // A reconnect whose timer fired just before this is sitting inside the
+    // handshake, and a handshake in progress has published no connection yet -
+    // so there was nothing here to close and stop() returned at once. The
+    // guard that closes such an attempt runs at the end of it, which by then
+    // could be after the process had gone: the child it spawned outlived the
+    // agent. Waiting for the attempt is what makes this the end of both.
+    await this.connecting?.catch(() => undefined);
+
     const conn = this.connection;
     this.connection = undefined;
     this.healthy = false;
@@ -268,7 +279,19 @@ export class McpToolClient implements ToolProvider {
     }
   }
 
-  private async connect(): Promise<void> {
+  /**
+   * One attempt at the server, tracked while it runs so stop() can wait for it.
+   */
+  private connect(): Promise<void> {
+    const attempt = this.openConnection().finally(() => {
+      if (this.connecting === attempt) this.connecting = undefined;
+    });
+    this.connecting = attempt;
+
+    return attempt;
+  }
+
+  private async openConnection(): Promise<void> {
     const transport = this.createTransport({
       command: this.opts.command,
       args: this.opts.args,
@@ -335,6 +358,10 @@ export class McpToolClient implements ToolProvider {
   }
 
   private scheduleReconnect(): void {
+    // A connect that fails while stop() is waiting for it must not arm a new
+    // timer behind the one stop() just cleared.
+    if (this.stopped) return;
+
     const { baseDelayMs, maxDelayMs, maxAttempts } = this.reconnect;
     if (maxAttempts > 0 && this.reconnectAttempts >= maxAttempts) {
       this.logger.error(

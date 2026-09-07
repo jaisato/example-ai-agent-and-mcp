@@ -705,11 +705,53 @@ describe("McpToolClient", () => {
     await vi.advanceTimersByTimeAsync(100);
     expect(created).toHaveLength(2);
 
-    // ...and the agent shuts down while that connect is still pending.
-    await mcp.stop();
+    // ...and the agent shuts down while that connect is still pending. The
+    // handshake lands during the shutdown, which is what stop() now waits for.
+    const stopping = mcp.stop();
     letTheSlowConnectFinish?.();
+    await stopping;
+
+    expect(slow.close).toHaveBeenCalledOnce();
+    expect(mcp.isHealthy()).toBe(false);
+  });
+
+  /**
+   * And it waits for that connect rather than returning ahead of it. Closing
+   * the attempt afterwards is only half the job: stop() resolving first is
+   * what let the shutdown path run to the end of the process while the child
+   * was still starting, and nothing closes a child whose parent is gone.
+   */
+  it("waits for a reconnect already in its handshake before returning", async () => {
+    vi.useFakeTimers();
+    let letTheSlowConnectFinish: (() => void) | undefined;
+    const slow = fakeClient({
+      connect: vi.fn(
+        () =>
+          new Promise<void>((resolve) => {
+            letTheSlowConnectFinish = resolve;
+          }),
+      ),
+    });
+    const { mcp, created } = makeMcp({ clients: [fakeClient(), slow] });
+    await mcp.start();
+
+    created[0]?.onclose?.();
+    await vi.advanceTimersByTimeAsync(100);
+    expect(created).toHaveLength(2);
+
+    let returned = false;
+    const stopping = mcp.stop().then(() => {
+      returned = true;
+    });
     await vi.advanceTimersByTimeAsync(0);
 
+    expect(returned).toBe(false);
+    expect(slow.close).not.toHaveBeenCalled();
+
+    letTheSlowConnectFinish?.();
+    await stopping;
+
+    expect(returned).toBe(true);
     expect(slow.close).toHaveBeenCalledOnce();
     expect(mcp.isHealthy()).toBe(false);
   });

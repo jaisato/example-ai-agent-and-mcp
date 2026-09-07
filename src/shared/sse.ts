@@ -64,14 +64,20 @@ export async function* parseSseEvents(body: AsyncIterable<Uint8Array>): AsyncGen
   for await (const chunk of body) {
     buffer += decoder.decode(chunk, { stream: true });
 
-    if (buffer.length > MAX_LINE_CHARS) {
-      throw new SseLimitExceeded(`line exceeds ${MAX_LINE_CHARS} characters with no terminator`);
-    }
-
     for (let split = nextLine(buffer, false); split !== null; split = nextLine(buffer, false)) {
       buffer = split[1];
       const event = take(split[0]);
       if (event !== null) yield event;
+    }
+
+    // After the lines are out, not before: what the cap is about is a line
+    // that never ends, and only the remainder is that line. Chunk boundaries
+    // are the network's business, so one read can carry several complete lines
+    // - two events of 600,000 characters arriving together were refused as one
+    // overlong line of 1.2 million, a stream that is perfectly well formed and
+    // well inside what this will hold.
+    if (buffer.length > MAX_LINE_CHARS) {
+      throw new SseLimitExceeded(`line exceeds ${MAX_LINE_CHARS} characters with no terminator`);
     }
   }
 

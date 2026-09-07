@@ -274,6 +274,37 @@ describe("KnowledgeBase caps", () => {
   });
 
   /**
+   * And the same caps over the seed, which a fresh boot serves.
+   *
+   * The seed is our own content, but the caps are the operator's: with
+   * MCP_KB_MAX_NOTES at 1 all three seed notes were served anyway. A
+   * file-backed store only began honouring the number at the next restart, an
+   * in-memory one never did, and the two views disagreed inside one process -
+   * remove() rebuilds the served list through the caps, so they appeared the
+   * moment a note was deleted.
+   */
+  it("applies the caps to the seed notes as well", async () => {
+    const uncapped = await KnowledgeBase.open(undefined);
+    expect(uncapped.list().length).toBeGreaterThan(1);
+
+    expect((await KnowledgeBase.open(undefined, { maxNotes: 1 })).list()).toHaveLength(1);
+    expect((await KnowledgeBase.open(undefined, { maxNoteChars: 1 })).list()).toEqual([]);
+  });
+
+  /** The whole seed is still the write set, exactly as the whole file is. */
+  it("writes every seed note to a new file whatever the caps serve", async () => {
+    const path = join(dir, "kb.json");
+
+    const kb = await KnowledgeBase.open(path, { maxNotes: 1 });
+
+    expect(kb.list()).toHaveLength(1);
+    expect(await notesOnDisk(path)).toHaveLength(3);
+
+    // So raising the cap brings the rest back, as it does for any other file.
+    expect((await KnowledgeBase.open(path, { maxNotes: 10 })).list()).toHaveLength(3);
+  });
+
+  /**
    * The caps were applied on the way in and not on the way out, so a file
    * written under a higher limit - or edited by hand - was loaded whole: every
    * note held in memory, rewritten on every add, and handed to the model by
