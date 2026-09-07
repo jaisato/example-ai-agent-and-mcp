@@ -11,6 +11,7 @@ import rateLimit, {
   MemoryStore,
   type AugmentedRequest,
   type RateLimitInfo,
+  type Store,
 } from "express-rate-limit";
 import type { Logger } from "../shared/logger.js";
 import type {
@@ -72,8 +73,16 @@ export interface SecurityOptions {
   authToken?: string;
   /** When non-empty, enables CORS restricted to these origins. */
   allowedOrigins?: string[];
-  /** When `limit > 0`, rate-limits the JSON-RPC endpoint. */
-  rateLimit?: { windowMs: number; limit: number };
+  /**
+   * When `limit > 0`, rate-limits the JSON-RPC endpoint.
+   *
+   * `store` replaces the in-process counter. One process counts only its own
+   * traffic, so a deployment behind several replicas hands each caller the
+   * limit once per replica; a shared store (Redis, say) makes the window one
+   * window. It is also what lets a test drive two requests through the
+   * reservation in a chosen order.
+   */
+  rateLimit?: { windowMs: number; limit: number; store?: Store };
   /**
    * Reject a user message whose JSON serialisation is longer than this many
    * characters (default DEFAULT_MAX_INPUT_CHARS). Measured on the whole
@@ -239,7 +248,10 @@ export function buildServer({
   // rest, a limit of one request a window still bought DEFAULT_MAX_BATCH model
   // executions, and a batch of notifications bought them without even waiting
   // for an answer.
-  const limiterStore = sec.rateLimit && sec.rateLimit.limit > 0 ? new MemoryStore() : undefined;
+  const limiterStore =
+    sec.rateLimit && sec.rateLimit.limit > 0
+      ? (sec.rateLimit.store ?? new MemoryStore())
+      : undefined;
   if (sec.rateLimit && sec.rateLimit.limit > 0) {
     rpcMiddleware.push(
       rateLimit({
@@ -279,6 +291,16 @@ export function buildServer({
    * still available, and the next one was rejected; and a batch refused here
    * never reached the limiter's own handler, so it carried no Retry-After at
    * all. Both are put right on the way out.
+   *
+   * Charged first and judged afterwards, on the total the charge produced.
+   * Asking `state.remaining` and then incrementing is a check against a
+   * snapshot the middleware took, and two batches from one key race through
+   * it: against a limit of three, two two-call batches each read a remaining
+   * of two and one, each found room for its extra call, and four model
+   * executions ran on a budget of three. Reserving first makes the store the
+   * one place that decides - whoever's increment crosses the limit sees it in
+   * its own answer - and a reservation that does not fit is handed straight
+   * back, so a refused batch leaves the count exactly as it found it.
    */
   async function batchFits(req: Request, res: Response, calls: number): Promise<boolean> {
     // The middleware puts this there when it lets the request through; without
@@ -287,17 +309,25 @@ export function buildServer({
     if (!limiterStore || !state) return true;
 
     const extra = calls - 1;
+    if (extra <= 0) return true;
 
-    if (extra > state.remaining) {
-      // Nothing was charged, so `remaining` still stands; what the caller is
-      // missing is when a batch this size would fit, which is the reset.
+    let total = state.used;
+    for (let i = 0; i < extra; i++) {
+      total = (await limiterStore.increment(state.key)).totalHits;
+    }
+
+    if (total > state.limit) {
+      // Hand every unit of this reservation back: the batch is not running, so
+      // it must not hold quota that another caller could have used.
+      for (let i = 0; i < extra; i++) await limiterStore.decrement(state.key);
+      // What the caller is missing is when a batch this size would fit, which
+      // is the reset.
       res.setHeader("Retry-After", String(resetSeconds(state)));
+
       return false;
     }
 
-    for (let i = 0; i < extra; i++) await limiterStore.increment(state.key);
-
-    res.setHeader("RateLimit-Remaining", String(state.remaining - extra));
+    res.setHeader("RateLimit-Remaining", String(Math.max(0, state.limit - total)));
 
     return true;
   }

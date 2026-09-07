@@ -218,8 +218,13 @@ validation — and the HTTP status policy are described in
     `--agent`, never to a card `url` that points elsewhere.
   - `A2A_ALLOWED_ORIGINS` — comma-separated CORS allow-list.
   - `A2A_RATE_LIMIT` (+ `A2A_RATE_LIMIT_WINDOW_MS`) — per-window request cap,
-    answered 429 with `Retry-After`. Set `A2A_TRUST_PROXY` when a reverse proxy
-    sits in front, so the limiter keys on the real client address.
+    answered 429 with `Retry-After`. A batch is charged for every call it
+    carries, and the quota is reserved before the batch runs: the store, not
+    the snapshot the middleware took, decides whether it fits. Set
+    `A2A_TRUST_PROXY` when a reverse proxy sits in front, so the limiter keys
+    on the real client address, and pass `security.rateLimit.store` (a shared
+    store such as Redis) when several replicas must count one window between
+    them — the in-process default gives each replica the limit over again.
   - `A2A_MAX_INPUT_CHARS` — reject a user message whose JSON serialisation
     (text and data parts alike) exceeds the cap; `A2A_MAX_PARTS` and
     `A2A_MAX_BATCH` cap the parts per message and the calls per JSON-RPC batch.

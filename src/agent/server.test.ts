@@ -1,6 +1,7 @@
 import { afterEach, describe, it, expect, vi } from "vitest";
 import { createServer, type Server } from "node:http";
 import request from "supertest";
+import { MemoryStore, type Store } from "express-rate-limit";
 import {
   buildServer,
   type ContextOptions,
@@ -1413,6 +1414,77 @@ describe("rate limiting (flag-gated)", () => {
     // Retry-After: without it the caller was told to go away with no idea
     // when a batch this size would fit.
     expect(batch.headers["retry-after"]).toBeDefined();
+  });
+
+  /**
+   * Two batches from one key, in flight together, cannot spend more than the
+   * window holds.
+   *
+   * The check used to read `remaining` off the snapshot the middleware took
+   * for that request and then increment without looking again: against a
+   * limit of three, two two-call batches each saw room for their extra call
+   * and four model executions ran on a budget of three. Charging first and
+   * judging the total the charge produced makes the store the one place that
+   * decides.
+   */
+  it("does not let two concurrent batches spend the same allowance twice", async () => {
+    // The store sets the order, because a client cannot: the first batch's
+    // reservation is parked until the second request has taken its own
+    // snapshot, so both read the counter before either has charged for its
+    // extra call. That is the interleaving, and on this store it is exact.
+    let secondHasCounted!: () => void;
+    const secondCounted = new Promise<void>((resolve) => (secondHasCounted = resolve));
+    const inner = new MemoryStore();
+    let hits = 0;
+    const store: Store = {
+      init: (options) => inner.init(options),
+      async increment(key) {
+        // 1: the first request's own hit. 2: its batch reserving the extra
+        // call. 3: the second request's own hit, which 2 waits for.
+        const hit = ++hits;
+        if (hit === 3) secondHasCounted();
+        if (hit === 2) await secondCounted;
+
+        return inner.increment(key);
+      },
+      decrement: (key) => inner.decrement(key),
+      resetKey: (key) => inner.resetKey(key),
+    };
+    const { app, executor } = makeApp({
+      security: { rateLimit: { windowMs: 60_000, limit: 3, store } },
+    });
+    const url = await listen(app);
+
+    const [first, second] = await Promise.all([
+      post(url, [sendMessage("a1"), sendMessage("a2")]),
+      post(url, [sendMessage("b1"), sendMessage("b2")]),
+    ]);
+
+    // One batch of two fits in a window of three; the other does not.
+    expect([first.status, second.status]).toEqual([200, 429]);
+    // Two calls ran, not four: the batch that lost is not partly executed.
+    expect(executor.run).toHaveBeenCalledTimes(2);
+    // And what the winner is told is what the store holds. Judged from the
+    // snapshot its own middleware took, it answered "1 left" while the third
+    // and last of the window had already been spent by the other request -
+    // and the next single call it was invited to make came back 429.
+    expect(first.headers.get("ratelimit-remaining")).toBe("0");
+  });
+
+  /** And the loser's reservation goes back, so the window is not left short. */
+  it("gives back the quota of a batch it refused", async () => {
+    const { app } = makeApp({ security: { rateLimit: { windowMs: 60_000, limit: 2 } } });
+
+    const refused = await request(app)
+      .post("/")
+      .send([sendMessage("one"), sendMessage("two"), sendMessage("three")]);
+    expect(refused.status).toBe(429);
+
+    // The refusal cost the window one hit - the middleware's, for the request
+    // itself - and nothing more: the call it reserved and did not run is back.
+    const next = await request(app).post("/").send(sendMessage("after"));
+    expect(next.status).toBe(200);
+    expect(next.headers["ratelimit-remaining"]).toBe("0");
   });
 
   it("applies the configured trust proxy setting", () => {
