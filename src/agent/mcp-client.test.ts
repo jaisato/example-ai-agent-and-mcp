@@ -52,6 +52,33 @@ describe("describeResult", () => {
     expect(out).toBe("3 notes");
   });
 
+  /**
+   * Only text can be the structured payload written out again, so only text
+   * suppresses it. A marker names a block and carries none of its fields:
+   * suppressing on any block at all sent the model "[image (image/png)]" and
+   * nothing else, which is a description of the envelope in place of the
+   * answer inside it.
+   */
+  it("keeps structured output beside a block that only names itself", () => {
+    expect(
+      describeResult({
+        content: [{ type: "image", mimeType: "image/png", data: "iVBOR" }],
+        structuredContent: { total: 3 },
+      }),
+    ).toBe('[image (image/png)]\n{\n  "total": 3\n}');
+
+    // And still not beside text, whichever else the result carries.
+    expect(
+      describeResult({
+        content: [
+          { type: "text", text: "3 notes" },
+          { type: "image", mimeType: "image/png", data: "iVBOR" },
+        ],
+        structuredContent: { total: 3 },
+      }),
+    ).toBe("3 notes\n[image (image/png)]");
+  });
+
   it("names a resource and carries its text", () => {
     expect(
       describeResult({

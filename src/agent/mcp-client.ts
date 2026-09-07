@@ -385,12 +385,20 @@ export function describeResult(result: unknown): string {
     structuredContent?: unknown;
   };
 
-  const parts = [collectText(content), describeBlocks(content)].filter(Boolean);
-  if (parts.length === 0 && structuredContent !== undefined) {
-    // Only when the blocks said nothing: a server that mirrors its structured
-    // output into a text block must not have it read out twice.
-    return safeJson(structuredContent);
+  const text = collectText(content);
+  const parts = [text, describeBlocks(content)].filter(Boolean);
+
+  // Only text suppresses the structured payload, because only text can be that
+  // payload written out again - which is what the spec expects of a server
+  // serving clients that read text alone, and reading it twice is the thing to
+  // avoid. A marker names a block, it does not carry its fields: a result
+  // pairing an image with structuredContent reached the model as
+  // "[image (image/png)]" and nothing else, which is the whole answer missing
+  // behind a description of its envelope.
+  if (text === "" && structuredContent !== undefined) {
+    parts.push(safeJson(structuredContent));
   }
+
   return parts.join("\n");
 }
 

@@ -19,7 +19,41 @@ const NoteSchema = z.object({
   tags: z.array(z.string()).default([]),
   createdAt: z.string(),
 });
-const KbFileSchema = z.object({ notes: z.array(NoteSchema).default([]) });
+/**
+ * Ids are identities, so two notes may not share one.
+ *
+ * Nothing this server writes can produce a collision - every id is a
+ * randomUUID - but the file is plain JSON and gets imported, merged and
+ * hand-edited, and a duplicate id turns every write into a write on all of
+ * them: update() derives the new note from the first match and then replaces
+ * each note carrying that id, so editing one note's title silently takes the
+ * bodies, tags and timestamps of the others with it, while in memory only the
+ * first changes until the next start. Refused on load instead, which puts the
+ * file through the path a malformed one already takes: moved aside intact,
+ * with a line saying where it went.
+ */
+const KbFileSchema = z.object({
+  notes: z
+    .array(NoteSchema)
+    .default([])
+    .superRefine((notes, ctx) => {
+      const seen = new Set<string>();
+
+      for (const [index, note] of notes.entries()) {
+        if (seen.has(note.id)) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: [index, "id"],
+            message: `two notes share the id ${note.id}`,
+          });
+
+          return;
+        }
+
+        seen.add(note.id);
+      }
+    }),
+});
 
 /** Called when an existing knowledge-base file can't be parsed. */
 export type WarnFn = (message: string, err: unknown) => void;

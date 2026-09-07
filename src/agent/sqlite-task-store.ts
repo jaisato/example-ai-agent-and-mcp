@@ -111,6 +111,17 @@ export class SqliteTaskStore implements TaskStore {
     };
 
     this.failOrphanedTasks();
+
+    // Retention is what this process was configured with, not what the file
+    // was last written under. Sweeping only on create() and on a terminal
+    // transition meant reopening a store with a smaller A2A_MAX_TASKS - or
+    // with a TTL the rows already sit outside of - kept serving every row
+    // above the new limit until somebody happened to send a message, and kept
+    // serving them for good with the TTL off. After failOrphanedTasks(),
+    // because the rows it just moved to `failed` are no longer protected and
+    // are exactly the ones this sweep should be free to drop.
+    this.evictExpired();
+    this.enforceSizeCap();
   }
 
   /**

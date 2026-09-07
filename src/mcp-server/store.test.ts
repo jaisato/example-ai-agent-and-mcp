@@ -92,6 +92,58 @@ describe("KnowledgeBase.open", () => {
     expect(kb.list()).toHaveLength(3);
     expect(onWarn.mock.calls[0]?.[0]).toContain(backups[0]);
   });
+
+  /**
+   * An id is an identity, and update() writes through it: it derives the new
+   * note from the first match and then replaces every note carrying that id,
+   * so editing one note's title in a merged or hand-edited file silently took
+   * the bodies, tags and timestamps of the others with it - while in memory
+   * only the first changed, so disk and process disagreed until the next
+   * start. Refused on load, down the same path a malformed file takes: nothing
+   * is lost, and the operator is told where it went.
+   */
+  it("refuses a file whose notes share an id, keeping it intact", async () => {
+    const path = join(dir, "kb.json");
+    const at = "2024-01-01T00:00:00.000Z";
+    const clash = JSON.stringify({
+      notes: [
+        { id: "n1", title: "First", body: "one", tags: [], createdAt: at },
+        { id: "n1", title: "Second", body: "two", tags: [], createdAt: at },
+      ],
+    });
+    await writeFile(path, clash, "utf8");
+    const onWarn = vi.fn();
+
+    const kb = await KnowledgeBase.open(path, { onWarn });
+
+    const backups = (await readdir(dir)).filter((f) => f.startsWith("kb.json.corrupt-"));
+    expect(backups).toHaveLength(1);
+    expect(await readFile(join(dir, backups[0] ?? ""), "utf8")).toBe(clash);
+    expect(kb.list()).toHaveLength(3);
+    expect(onWarn.mock.calls[0]?.[0]).toContain(backups[0]);
+  });
+
+  /** Distinct ids in the same file are not a clash, however alike the notes. */
+  it("opens a file whose notes differ only by their ids", async () => {
+    const path = join(dir, "kb.json");
+    const at = "2024-01-01T00:00:00.000Z";
+    await writeFile(
+      path,
+      JSON.stringify({
+        notes: [
+          { id: "n1", title: "Same", body: "same", tags: [], createdAt: at },
+          { id: "n2", title: "Same", body: "same", tags: [], createdAt: at },
+        ],
+      }),
+      "utf8",
+    );
+    const onWarn = vi.fn();
+
+    const kb = await KnowledgeBase.open(path, { onWarn });
+
+    expect(kb.list().map((n) => n.id)).toEqual(["n1", "n2"]);
+    expect(onWarn).not.toHaveBeenCalled();
+  });
 });
 
 describe("KnowledgeBase.search", () => {

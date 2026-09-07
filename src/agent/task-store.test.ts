@@ -719,6 +719,48 @@ describe("SqliteTaskStore persistence", () => {
     expect(reopened.get(task.id)).toBeUndefined();
   });
 
+  /**
+   * Retention is what the process was started with, not what the file was last
+   * written under. Sweeping only on create() and on a terminal transition, a
+   * store reopened with a smaller A2A_MAX_TASKS went on serving every row above
+   * the new limit until somebody happened to send a message - and with the TTL
+   * off, which is the documented way to keep tasks indefinitely, nothing ever
+   * came to reclaim them.
+   */
+  it("applies the retention it was opened with, before anything is asked of it", () => {
+    const { open } = reopenable();
+    const first = open({ maxTasks: 10, ttlMs: 0 });
+    const ids = [1, 2, 3, 4].map((n) => {
+      const task = first.create({ userMessage: userMessage(`note ${n}`) });
+      first.setStatus(task.id, "working");
+      first.setStatus(task.id, "completed");
+      return task.id;
+    });
+    first.close();
+
+    const reopened = open({ maxTasks: 2, ttlMs: 0 });
+
+    expect(reopened.size).toBe(2);
+    // The oldest go first, as they do in every other sweep.
+    expect(ids.map((id) => reopened.get(id) !== undefined)).toEqual([false, false, true, true]);
+  });
+
+  /** And the same for a TTL the rows were already outside of. */
+  it("drops what the ttl it was opened with had already expired", () => {
+    const { open } = reopenable();
+    const clock = { now: 1_000 };
+    const first = open({ ttlMs: 0, clock: () => clock.now });
+    const task = first.create({ userMessage: userMessage("old") });
+    first.setStatus(task.id, "working");
+    first.setStatus(task.id, "completed");
+    first.close();
+
+    clock.now = 1_000_000;
+    const reopened = open({ ttlMs: 100, clock: () => clock.now });
+
+    expect(reopened.size).toBe(0);
+  });
+
   it("keeps every conversation's tasks apart across a reopen", () => {
     const { open } = reopenable();
     const first = open();
