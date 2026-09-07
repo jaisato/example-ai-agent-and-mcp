@@ -20,6 +20,18 @@ export interface ToolError {
   message: string;
   /** Whether trying the same call again could plausibly succeed. */
   retryable: boolean;
+  /**
+   * Which server was unreachable, on an `unavailable` failure: the prefix of
+   * the tool's own name, and the prefix the model is told to stop calling.
+   *
+   * A pool serves several servers, and one of them going down says nothing
+   * about the others. Without this the model was told to stop calling tools
+   * altogether and to report the knowledge base unreachable - when the server
+   * that failed may have been the ticket system, and the knowledge base was
+   * right there, still answering. Absent on every other code: what went wrong
+   * there was the call, not the server.
+   */
+  server?: string;
 }
 
 /** Longest error message forwarded to the model; the rest is in the log. */

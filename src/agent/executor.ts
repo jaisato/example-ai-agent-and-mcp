@@ -12,6 +12,7 @@ import type {
 } from "@anthropic-ai/sdk/resources/messages.mjs";
 import type { Logger } from "../shared/logger.js";
 import type { ToolProvider } from "./mcp-client.js";
+import { namespaceOf } from "./mcp-pool.js";
 import { toToolError, type ToolError } from "./tool-error.js";
 
 const SYSTEM_PROMPT = `You are the Knowledge Agent, an A2A-compatible agent.
@@ -32,9 +33,12 @@ When a tool call fails you get a JSON object in place of its output:
 {"code": ..., "message": ..., "retryable": ...}. Act on the code:
 - invalid_arguments: the call was malformed. Correct the arguments and call
   again; the same arguments will fail the same way.
-- unavailable: the tool server is unreachable. Do not call any tool again in
-  this turn; answer from what you already know and say the knowledge base
-  could not be reached.
+- unavailable: the server that provides that tool is unreachable - its name is
+  in the "server" field, and it is the prefix of the tool's own name. Do not
+  call any tool with that prefix again in this turn. Tools from the other
+  servers are unaffected: use them. If what you needed was only on the server
+  that failed, answer from what you already know and say which source could
+  not be reached.
 - timeout: the call ran too long. Retry it at most once.
 - internal: the tool ran and failed. Do not repeat the identical call; try a
   different approach or explain that the operation did not succeed.
@@ -371,7 +375,7 @@ export class AgentExecutor {
       // whatever that carried - a path, a stack frame, a third-party server's
       // internals - would end up in its context and possibly in its answer.
       // The original stays here, in the log.
-      const error = toToolError(err);
+      const error = withFailedServer(toToolError(err), use.name);
       log.warn({ err, tool: use.name, code: error.code }, "MCP tool call failed");
       record = { name: use.name, input: args, output: JSON.stringify(error), error };
     }
@@ -498,4 +502,19 @@ function asArgs(input: unknown): Record<string, unknown> {
   return typeof input === "object" && input !== null && !Array.isArray(input)
     ? (input as Record<string, unknown>)
     : {};
+}
+
+/**
+ * Names the server on an `unavailable` failure, so the model can stand down
+ * from that one and keep using the rest.
+ *
+ * Only there: every other code is about the call, and naming a server would
+ * invite the model to give up on a whole namespace over one bad argument. A
+ * tool called without a prefix has no server to name either - the pool
+ * refuses such a name as unknown, so it never reaches here as unavailable.
+ */
+function withFailedServer(error: ToolError, toolName: string): ToolError {
+  if (error.code !== "unavailable") return error;
+  const server = namespaceOf(toolName);
+  return server === "" ? error : { ...error, server };
 }

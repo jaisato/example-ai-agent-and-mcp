@@ -245,7 +245,7 @@ export class McpToolPool implements ToolProvider {
 
   private route(name: string): { client: ToolProvider; tool: string } {
     const separator = name.indexOf(NAMESPACE_SEPARATOR);
-    const server = separator === -1 ? "" : name.slice(0, separator);
+    const server = namespaceOf(name);
     const tool = name.slice(separator + NAMESPACE_SEPARATOR.length);
     const client = this.clients.get(server);
     // MethodNotFound rather than a bare Error: `tool-error.ts` turns it into
@@ -260,6 +260,19 @@ export class McpToolPool implements ToolProvider {
 
 export function qualify(server: string, tool: string): string {
   return `${server}${NAMESPACE_SEPARATOR}${tool}`;
+}
+
+/**
+ * Which server a qualified tool name belongs to, or `""` for a bare name.
+ *
+ * Routing needs it, and so does a failure: a server that goes down takes only
+ * its own tools with it, and the model is told which prefix to stop calling.
+ * Both read the prefix the same way, from here, so a name the pool routes one
+ * way cannot be reported as belonging to another.
+ */
+export function namespaceOf(name: string): string {
+  const separator = name.indexOf(NAMESPACE_SEPARATOR);
+  return separator === -1 ? "" : name.slice(0, separator);
 }
 
 function defaultClient(

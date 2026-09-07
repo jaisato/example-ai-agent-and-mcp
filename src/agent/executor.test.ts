@@ -1,5 +1,6 @@
 import { describe, it, expect, vi } from "vitest";
 import type Anthropic from "@anthropic-ai/sdk";
+import { ErrorCode, McpError } from "@modelcontextprotocol/sdk/types.js";
 import {
   AgentExecutor,
   DEFAULT_MAX_RETRIES,
@@ -297,6 +298,61 @@ describe("AgentExecutor.run", () => {
       message: "the tool server is not connected",
       retryable: false,
     });
+  });
+
+  it("names the server that went down, so the healthy ones stay usable", async () => {
+    // A pool serves several servers and one going down says nothing about the
+    // others. Without the name the model was told to stop calling tools
+    // altogether and to report the knowledge base unreachable - when what
+    // failed may have been the ticket system, and the knowledge base was
+    // right there, still answering.
+    const create = vi
+      .fn()
+      .mockResolvedValueOnce({
+        stop_reason: "tool_use",
+        content: [{ type: "tool_use", id: "t1", name: "tickets__search", input: {} }],
+      })
+      .mockResolvedValueOnce({ stop_reason: "end_turn", content: [{ type: "text", text: "ok" }] });
+    const mcp = fakeMcp({ callTool: vi.fn().mockRejectedValue(new McpUnavailableError()) });
+
+    const result = await buildExecutor(create, mcp).run("q");
+
+    expect(result.toolCalls[0]?.error?.server).toBe("tickets");
+    // The model is shown the same object, so the name reaches it.
+    expect(JSON.parse(result.toolCalls[0]?.output ?? "")).toEqual(result.toolCalls[0]?.error);
+  });
+
+  it("names no server when the call itself was wrong", async () => {
+    // `invalid_arguments` is about the call, and naming a server there would
+    // invite the model to give up on a whole namespace over one bad argument.
+    const create = vi
+      .fn()
+      .mockResolvedValueOnce({
+        stop_reason: "tool_use",
+        content: [{ type: "tool_use", id: "t1", name: "tickets__search", input: {} }],
+      })
+      .mockResolvedValueOnce({ stop_reason: "end_turn", content: [{ type: "text", text: "ok" }] });
+    const mcp = fakeMcp({
+      callTool: vi.fn().mockRejectedValue(new McpError(ErrorCode.InvalidParams, "bad field")),
+    });
+
+    const result = await buildExecutor(create, mcp).run("q");
+
+    expect(result.toolCalls[0]?.error?.code).toBe("invalid_arguments");
+    expect(result.toolCalls[0]?.error).not.toHaveProperty("server");
+  });
+
+  it("tells the model to stand down from one namespace, not from every tool", async () => {
+    // Read off the request, not off the constant: what matters is the text the
+    // model is actually sent.
+    const create = toolThenAnswer("ok");
+    await buildExecutor(create, fakeMcp({})).run("q");
+
+    const system = JSON.stringify(paramsOfCall(create, 0).system);
+    expect(system).toContain('\\"server\\" field');
+    expect(system).toContain("that prefix again in this turn");
+    expect(system).toContain("servers are unaffected");
+    expect(system).not.toContain("Do not call any tool again");
   });
 
   it("never sends an empty tool_result", async () => {
