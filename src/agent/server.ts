@@ -7,7 +7,11 @@ import express, {
   type Response,
 } from "express";
 import cors from "cors";
-import rateLimit from "express-rate-limit";
+import rateLimit, {
+  MemoryStore,
+  type AugmentedRequest,
+  type RateLimitInfo,
+} from "express-rate-limit";
 import type { Logger } from "../shared/logger.js";
 import type {
   AgentCard,
@@ -228,6 +232,14 @@ export function buildServer({
   // the body is parsed: an unauthenticated or rate-limited caller should not
   // get to spend this process's time (or a megabyte of its memory) on JSON.
   const rpcMiddleware: RequestHandler[] = [];
+  // Held so a batch can be charged for the calls it carries. The middleware
+  // runs before the body is parsed - on purpose: a caller over its limit must
+  // not get to spend a megabyte of this process's memory on JSON - so by the
+  // time the batch is known, its one hit has already been counted. Without the
+  // rest, a limit of one request a window still bought DEFAULT_MAX_BATCH model
+  // executions, and a batch of notifications bought them without even waiting
+  // for an answer.
+  const limiterStore = sec.rateLimit && sec.rateLimit.limit > 0 ? new MemoryStore() : undefined;
   if (sec.rateLimit && sec.rateLimit.limit > 0) {
     rpcMiddleware.push(
       rateLimit({
@@ -235,11 +247,33 @@ export function buildServer({
         limit: sec.rateLimit.limit,
         standardHeaders: true,
         legacyHeaders: false,
+        store: limiterStore,
         handler: (req, res) => {
           res.status(429).json(rpcError(idOf(req), -32000, "Too many requests"));
         },
       }),
     );
+  }
+
+  /**
+   * Charges a batch for the calls beyond the first, and says whether it fits.
+   *
+   * Refused rather than merely counted: a batch that does not fit costs
+   * nothing to reject and everything to run, and the caller learns the same
+   * thing it would have learnt one call at a time.
+   */
+  async function batchFits(req: Request, calls: number): Promise<boolean> {
+    // The middleware puts this there when it lets the request through; without
+    // a limiter there is nothing to charge and every batch fits.
+    const state: RateLimitInfo | undefined = (req as AugmentedRequest).rateLimit;
+    if (!limiterStore || !state) return true;
+
+    const extra = calls - 1;
+    if (extra > state.remaining) return false;
+
+    for (let i = 0; i < extra; i++) await limiterStore.increment(state.key);
+
+    return true;
   }
   if (sec.authToken) {
     rpcMiddleware.push(makeAuthMiddleware(sec.authToken));
@@ -267,6 +301,10 @@ export function buildServer({
         }
         if (calls.length > maxBatch) {
           res.json(rpcError(null, -32600, `Invalid Request: batch exceeds ${maxBatch} calls`));
+          return;
+        }
+        if (!(await batchFits(req, calls.length))) {
+          res.status(429).json(rpcError(null, -32000, "Too many requests"));
           return;
         }
         const settled = await Promise.all(calls.map((call) => dispatch(call, ctx)));

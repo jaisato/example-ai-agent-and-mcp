@@ -85,14 +85,31 @@ describe("buildHistory", () => {
   });
 
   it("merges consecutive turns of the same role so the roles alternate", () => {
-    // Two questions in a row: the first task failed, so no answer came between.
+    // One task, two messages back: the Messages API takes one turn per role.
     const history = buildHistory([
-      task(text("user", "are you there?")),
       task(text("user", "hello?"), text("agent", "here"), text("agent", "sorry for the delay")),
     ]);
     expect(history).toEqual([
-      { role: "user", text: "are you there?\nhello?" },
+      { role: "user", text: "hello?" },
       { role: "assistant", text: "here\nsorry for the delay" },
+    ]);
+  });
+
+  /**
+   * A task that failed or was canceled asked something and never said anything
+   * back. The executor that ran the next task did not see that prompt either -
+   * it was trailing then, and trailing prompts are dropped - so replaying it
+   * merged it into the next question and made that task's answer stand as the
+   * answer to both: a conversation the model is told it had.
+   */
+  it("drops a question an interior task never answered", () => {
+    const history = buildHistory([
+      task(text("user", "are you there?")),
+      task(text("user", "hello?"), text("agent", "here")),
+    ]);
+    expect(history).toEqual([
+      { role: "user", text: "hello?" },
+      { role: "assistant", text: "here" },
     ]);
   });
 

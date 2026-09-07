@@ -36,20 +36,41 @@ export interface ContextLimits {
  *     characters. An unbounded history is a bill that grows with every turn
  *     and, eventually, a request the context window cannot hold.
  *
+ *   - **Answered prompts only.** A task that failed or was canceled asked
+ *     something and never said anything back, and its prompt is not a turn of
+ *     the conversation: the executor that ran the *next* task never saw it
+ *     either, because it was trailing then and trailing user turns are
+ *     dropped. Replayed now it would merge into the next prompt, and that
+ *     task's answer would stand as the answer to both - a conversation the
+ *     model is told it had.
+ *
  * The result is a strictly alternating list that starts with a user turn and
  * ends with an agent one - consecutive same-role turns are merged, a leading
  * agent turn and a trailing user turn are dropped - because the caller appends
  * the new user message after it and the Messages API requires roles to
- * alternate. A trailing user turn is one whose task never produced an answer
- * (it failed, or was canceled); there is nothing to pair it with.
+ * alternate.
  */
 export function buildHistory(tasks: readonly Task[], limits: ContextLimits = {}): HistoryTurn[] {
   const maxMessages = limits.maxMessages ?? DEFAULT_CONTEXT_MAX_MESSAGES;
   const maxChars = limits.maxChars ?? DEFAULT_CONTEXT_MAX_CHARS;
   if (maxMessages <= 0 || maxChars <= 0) return [];
 
-  const merged = merge(tasks.flatMap((task) => task.history).flatMap(toTurn));
+  const merged = merge(tasks.flatMap(answered));
   return bound(merged, maxMessages, maxChars);
+}
+
+/**
+ * One task's turns, with any prompt it never answered taken off the end.
+ *
+ * Done per task rather than once over the flattened list: there, only the very
+ * last prompt could be dropped, and an unanswered task in the middle of a
+ * context merged its prompt into the next one.
+ */
+function answered(task: Task): HistoryTurn[] {
+  const turns = task.history.flatMap(toTurn);
+  while (turns.at(-1)?.role === "user") turns.pop();
+
+  return turns;
 }
 
 function toTurn(message: Message): HistoryTurn[] {

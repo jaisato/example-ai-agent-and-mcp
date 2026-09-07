@@ -1358,6 +1358,38 @@ describe("rate limiting (flag-gated)", () => {
     expect(second.body.id).toBeNull();
   });
 
+  /**
+   * The limiter runs before the body is parsed, so a batch had counted as one
+   * request however many calls it carried: a limit of one a window still
+   * bought a whole batch of model executions, and a batch of notifications
+   * bought them without waiting for an answer.
+   */
+  it("charges a batch for every call it carries", async () => {
+    const { app } = makeApp({ security: { rateLimit: { windowMs: 60_000, limit: 3 } } });
+
+    // Three calls, three of the window's allowance.
+    const batch = await request(app)
+      .post("/")
+      .send([sendMessage("one"), sendMessage("two"), sendMessage("three")]);
+    expect(batch.status).toBe(200);
+    expect(batch.body).toHaveLength(3);
+
+    const next = await request(app).post("/").send(sendMessage());
+    expect(next.status).toBe(429);
+  });
+
+  it("refuses a batch that does not fit rather than running part of it", async () => {
+    const { app, executor } = makeApp({ security: { rateLimit: { windowMs: 60_000, limit: 2 } } });
+
+    const batch = await request(app)
+      .post("/")
+      .send([sendMessage("one"), sendMessage("two"), sendMessage("three")]);
+
+    expect(batch.status).toBe(429);
+    expect(batch.body.error.code).toBe(-32000);
+    expect(executor.run).not.toHaveBeenCalled();
+  });
+
   it("applies the configured trust proxy setting", () => {
     const { app } = makeApp({ security: { trustProxy: 1 } });
     expect(app.get("trust proxy")).toBe(1);
