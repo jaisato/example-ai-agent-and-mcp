@@ -685,7 +685,18 @@ async function handleMessageSend(params: MessageSendParamsInput, ctx: RpcContext
     userMessage: prepared.userMessage,
     metadata: { requestId: ctx.requestId },
   });
-  ctx.tasks.setStatus(task.id, "working");
+  try {
+    ctx.tasks.setStatus(task.id, "working");
+  } catch (err) {
+    // The write after `create`, which is a second trip to the store and can
+    // fail on its own - a SQLite file locked in between is enough. Left to
+    // propagate it was a -32603 over a task sitting in `submitted`: an active
+    // state, so retention holds it for the whole grace period, and for ever
+    // with A2A_ACTIVE_TASK_GRACE_MS at 0. The run has not started, so there is
+    // nothing to stop; what is needed is the terminal state, which is the same
+    // thing the completion write below asks failTask for.
+    return failTask(ctx, task, err);
+  }
 
   const run = ctx.runs.start(task.id);
   let result: ExecutorResult;

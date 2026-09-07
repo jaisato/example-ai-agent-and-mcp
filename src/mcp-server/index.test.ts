@@ -397,6 +397,46 @@ describe("kb://notes resources", () => {
     expect(content && "text" in content ? content.text : "").toContain("Restart pod-foo");
   });
 
+  /**
+   * Ids this server mints are UUIDs, but the store keeps whatever string the
+   * file holds - hand-edited, imported, written by something else - and an id
+   * is not a URI. Interpolated raw, a slash split the path and the template
+   * matched nothing at all, while a space or a letter outside ASCII was
+   * percent-encoded by the URL parsing on the way back and looked up in that
+   * spelling, which the store does not hold. Either way `resources/list`
+   * advertised notes `resources/read` could not fetch.
+   */
+  it.each([
+    ["a slash", "notes/2016/runbook"],
+    ["a space", "runbook 7"],
+    ["a letter outside ASCII", "café"],
+    ["a percent sign", "50%"],
+    ["what looks like an escape already", "a%2Fb"],
+    ["a question mark and a hash", "a?b#c"],
+  ])("reads a note whose id carries %s", async (_what, id) => {
+    const path = join(dir, "kb.json");
+    await writeFile(
+      path,
+      JSON.stringify({
+        notes: [
+          { id, title: "Runbook", body: "Restart pod-foo", tags: [], createdAt: "2026-01-01" },
+        ],
+      }),
+    );
+    const client = await connect(createKbServer(await KnowledgeBase.open(path)));
+
+    // The URI the listing advertises is the one a client sends back, so the
+    // round trip is the whole of the contract.
+    const { resources } = await client.listResources();
+    expect(resources.map((r) => r.uri)).toEqual([noteUri(id)]);
+
+    const { contents } = await client.readResource({ uri: String(resources[0]?.uri) });
+
+    expect(contents).toHaveLength(1);
+    const content = contents[0];
+    expect(content && "text" in content ? content.text : "").toContain("Restart pod-foo");
+  });
+
   it("fails a URI that names no note", async () => {
     const client = await connect(createKbServer(await KnowledgeBase.open()));
     await expect(client.readResource({ uri: noteUri("nope") })).rejects.toThrow(/nope/);

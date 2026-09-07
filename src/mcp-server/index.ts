@@ -61,9 +61,44 @@ export const MAX_LISTED_RESOURCES = 500;
  */
 export const MAX_LISTED_TEXT = 200;
 
-/** The URI a note is addressable at, and cited by. */
+/**
+ * The URI a note is addressable at, and cited by.
+ *
+ * The id goes in encoded, which is what `kb://notes/{id}` expands to and the
+ * only spelling a read can find its way back from. Ids this server mints are
+ * UUIDs and survive either way, but the store persists whatever string a file
+ * holds - hand-edited, imported, written by something else - and an id is not
+ * a URI. A slash split the path and the template stopped matching the URI at
+ * all; a space or a letter outside ASCII was left as it was here and
+ * percent-encoded by the URL parsing on the way back, so the read looked the
+ * encoded spelling up in a store that has the plain one. Either way
+ * `resources/list` advertised notes `resources/read` could not fetch.
+ */
 export function noteUri(id: string): string {
-  return `kb://notes/${id}`;
+  return `kb://notes/${encodeURIComponent(id)}`;
+}
+
+/**
+ * The note a matched `{id}` names, or undefined.
+ *
+ * The variable arrives as it sits in the URI - the template matches text and
+ * decodes nothing - so the encoding noteUri() applied is undone here. The
+ * spelling as it arrived is tried as well, and only after: a client may cite a
+ * note by its plain id, and an id that needs no encoding is the same string
+ * both ways, so the fallback costs a lookup and answers a request that would
+ * otherwise be a 404 for a note the store holds.
+ */
+function noteFor(kb: KnowledgeBase, matched: string): Note | undefined {
+  let decoded: string | undefined;
+
+  try {
+    decoded = decodeURIComponent(matched);
+  } catch {
+    // Not a valid escape sequence - `kb://notes/50%` - so nothing to undo.
+    decoded = undefined;
+  }
+
+  return (decoded === undefined ? undefined : kb.get(decoded)) ?? kb.get(matched);
 }
 
 const noteId = z
@@ -301,7 +336,7 @@ export function createKbServer(
     },
     (uri, variables) => {
       const id = Array.isArray(variables.id) ? variables.id[0] : variables.id;
-      const note = id ? kb.get(id) : undefined;
+      const note = id ? noteFor(kb, id) : undefined;
       if (!note) throw new NoteNotFound(String(id ?? ""));
       return {
         contents: [{ uri: uri.href, mimeType: "text/plain", text: formatNote(note) }],

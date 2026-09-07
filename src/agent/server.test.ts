@@ -1194,6 +1194,50 @@ describe("tasks evicted while in flight", () => {
     expect(tasks.get(created[0]!)?.status.state).toBe("failed");
   });
 
+  /**
+   * A store that takes `create` and then refuses the `working` write: a second
+   * trip to the store, which a SQLite file locked in between is enough to fail
+   * on its own. The terminal write still lands, which is what leaves the task
+   * somewhere it can be swept from.
+   */
+  function storeThatCannotStart(): { tasks: InMemoryTaskStore; created: string[] } {
+    const tasks = new InMemoryTaskStore();
+    const created: string[] = [];
+    const create = tasks.create.bind(tasks);
+    vi.spyOn(tasks, "create").mockImplementation((input) => {
+      const task = create(input);
+      created.push(task.id);
+      return task;
+    });
+    const setStatus = tasks.setStatus.bind(tasks);
+    vi.spyOn(tasks, "setStatus").mockImplementation((id, state, message) => {
+      if (state === "working") throw new Error("database is locked");
+      return setStatus(id, state, message);
+    });
+    return { tasks, created };
+  }
+
+  /**
+   * The same rule at the other end of the run. Left to propagate, the failure
+   * of the write that follows `create` was a -32603 over a task still sitting
+   * in `submitted` - an active state, so retention holds it for the whole grace
+   * period, and for ever with A2A_ACTIVE_TASK_GRACE_MS at 0. Nothing had
+   * started, so what the task needed was simply a terminal state.
+   */
+  it("fails the task when the store refused the first status write", async () => {
+    const { tasks, created } = storeThatCannotStart();
+    const { app, executor } = makeApp({ tasks });
+
+    const res = await request(app).post("/").send(sendMessage());
+
+    expect(res.status).toBe(200);
+    expect(res.body.error).toBeUndefined();
+    expect(res.body.result.status.state).toBe("failed");
+    expect(tasks.get(created[0]!)?.status.state).toBe("failed");
+    // Nothing ran: the task was over before the executor was asked.
+    expect(executor.run).not.toHaveBeenCalled();
+  });
+
   /** A store that cannot write at all has nothing left to answer with. */
   it("still reports an internal error when even the failure cannot be recorded", async () => {
     const { tasks } = storeThatCannotWrite();
