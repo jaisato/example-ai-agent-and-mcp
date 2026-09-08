@@ -116,6 +116,11 @@ export class McpToolClient implements ToolProvider {
   private stopped = false;
   /** The connect() attempt in flight, so stop() can wait for one to finish. */
   private connecting?: Promise<void>;
+  /**
+   * The transport of that attempt, held from the moment it exists so stop()
+   * can reach the child of a handshake that never finishes.
+   */
+  private pendingTransport?: StdioClientTransport;
   private reconnectTimer?: NodeJS.Timeout;
   private reconnectAttempts = 0;
 
@@ -265,7 +270,24 @@ export class McpToolClient implements ToolProvider {
     // guard that closes such an attempt runs at the end of it, which by then
     // could be after the process had gone: the child it spawned outlived the
     // agent. Waiting for the attempt is what makes this the end of both.
-    await this.connecting?.catch(() => undefined);
+    //
+    // For as long as the child gets to shut down cleanly, and no longer. An
+    // unbounded wait was the same failure from the other side: the SDK waits
+    // on `initialize`, a server that is spawned and then says nothing never
+    // sends one, and shutdown hung on a handshake that was never going to
+    // finish until the supervisor gave up on the agent - leaving that child
+    // running with nobody left to close it.
+    if (this.connecting) {
+      const settled = await withTimeout(
+        this.connecting.then(
+          () => true,
+          () => true,
+        ),
+        this.stopTimeoutMs,
+      );
+
+      if (!settled) await this.abandonHandshake();
+    }
 
     const conn = this.connection;
     this.connection = undefined;
@@ -297,6 +319,34 @@ export class McpToolClient implements ToolProvider {
   }
 
   /**
+   * Lets go of a handshake that is not going to finish, and of its child.
+   *
+   * The attempt itself is left running - there is no cancelling a promise -
+   * but it holds nothing that matters afterwards: it publishes no connection
+   * once `stopped` is set, and the process it spawned is gone by the time it
+   * notices. Killing before closing because close() would be one more thing to
+   * wait for from a server that has already stopped answering.
+   */
+  private async abandonHandshake(): Promise<void> {
+    const transport = this.pendingTransport;
+    this.pendingTransport = undefined;
+    if (!transport) return;
+
+    const pid = transport.pid;
+    this.logger.warn({ pid }, "the MCP handshake did not finish in time; abandoning it");
+
+    if (pid !== null) {
+      try {
+        this.kill(pid, "SIGKILL");
+      } catch {
+        // Already gone.
+      }
+    }
+
+    await withTimeout(transport.close(), this.stopTimeoutMs);
+  }
+
+  /**
    * One attempt at the server, tracked while it runs so stop() can wait for it.
    */
   private connect(): Promise<void> {
@@ -315,6 +365,20 @@ export class McpToolClient implements ToolProvider {
       env: { ...childEnv(process.env), ...this.opts.env },
       stderr: "pipe",
     });
+    // Published before the handshake starts, because that is when stop() may
+    // need it: everything below can hang, and the child is spawned by the
+    // first line of it.
+    this.pendingTransport = transport;
+
+    try {
+      await this.handshake(transport);
+    } finally {
+      // Unless a later attempt has taken the field over in the meantime.
+      if (this.pendingTransport === transport) this.pendingTransport = undefined;
+    }
+  }
+
+  private async handshake(transport: StdioClientTransport): Promise<void> {
     // The stream exists before the child does, so nothing it prints at startup
     // is lost. Anything a tool server writes to stderr is a problem report; it
     // goes out at warn, one line at a time, so log tooling can index it.
