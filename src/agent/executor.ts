@@ -55,10 +55,14 @@ export const DEFAULT_MAX_TOOL_TURNS = 6;
  * runs all of them, and every result goes both into the next model request and
  * into the artifact the task keeps. A hundred results at the per-result limit
  * is megabytes - past the model's context on the way out, and retained memory
- * per task on the way back. Past this, calls still run and their output still
- * reaches the artifact; what the model is handed is a line saying the budget is
- * spent, which is short, non-empty (the API rejects an empty tool_result) and
- * true.
+ * per task on the way back.
+ *
+ * Both halves, then. Past this, calls still run - a tool call is often wanted
+ * for what it does, not only for what it answers - and what is carried on is a
+ * line saying the budget is spent: to the model, because it is short, non-empty
+ * (the API rejects an empty tool_result) and true; to the artifact, naming the
+ * size of what was dropped. Exempting the artifact left the retained half of
+ * the reason unbounded, which is the half that lasts as long as the task does.
  */
 export const DEFAULT_MAX_TOOL_RESULT_CHARS = 400_000;
 
@@ -95,6 +99,29 @@ const NO_ANSWER_FALLBACK = "(no answer)";
  */
 const TOOL_BUDGET_SPENT =
   "[the tool ran; its output is not shown because this run's tool-output budget is spent]";
+
+/**
+ * The same absence in the artifact, where there is a reader who may want to
+ * know what was lost. The size is what tells a tool that answered nothing
+ * apart from one whose answer did not fit.
+ */
+function droppedOutput(chars: number): string {
+  return `[the tool ran and answered ${chars} characters; they are not kept because this run's tool-output budget is spent]`;
+}
+
+/**
+ * What the model is sent for one call. The API rejects an empty tool_result,
+ * and `output` is never empty: a successful call falls back to a placeholder,
+ * a failed one to the JSON of its error.
+ */
+function toolResultOf(use: ToolUseBlock, record: ToolCallRecord): ToolResultBlockParam {
+  return {
+    type: "tool_result",
+    tool_use_id: use.id,
+    content: record.output,
+    is_error: record.error !== undefined,
+  };
+}
 
 /** How much of the model's request one tool result takes up. */
 function contentLength(content: ToolResultBlockParam["content"]): number {
@@ -334,17 +361,19 @@ export class AgentExecutor {
 
       const toolResults: ToolResultBlockParam[] = [];
       for (const use of toolUses) {
-        const result = await this.invoke(use, toolCalls, signal, log, onEvent);
+        const record = await this.invoke(use, signal, log, onEvent);
+        const result = toolResultOf(use, record);
 
         const length = contentLength(result.content);
 
         if (spent + length > this.maxToolResultChars) {
-          // The call ran and its output is in the artifact; what the model is
-          // handed is this, because carrying it would put the run past its
-          // budget. Refused rather than trimmed to what is left, so the budget
-          // is a ceiling and not a floor - and counted per run rather than per
-          // result, because one result is already bounded and a hundred of them
-          // are not.
+          // The call ran; carrying what it answered would put the run past its
+          // budget, so neither copy of it is kept - the model's nor the
+          // artifact's. Refused rather than trimmed to what is left, so the
+          // budget is a ceiling and not a floor - and counted per run rather
+          // than per result, because one result is already bounded and a
+          // hundred of them are not. What the call was and whether it failed
+          // stay in the artifact either way; it is the output that is dropped.
           if (!warnedAboutBudget) {
             log.warn(
               { chars: spent, needed: length, limit: this.maxToolResultChars },
@@ -352,11 +381,13 @@ export class AgentExecutor {
             );
             warnedAboutBudget = true;
           }
+          toolCalls.push({ ...record, output: droppedOutput(record.output.length) });
           toolResults.push({ ...result, content: TOOL_BUDGET_SPENT });
           continue;
         }
 
         spent += length;
+        toolCalls.push(record);
         toolResults.push(result);
       }
       messages.push({ role: "user", content: toolResults });
@@ -441,13 +472,17 @@ export class AgentExecutor {
     return stream.finalMessage();
   }
 
+  /**
+   * Runs one tool call and reports what happened. Whether the record is kept
+   * is the loop's decision, not this method's: past the run's output budget
+   * what goes into the artifact is the call without its answer.
+   */
   private async invoke(
     use: ToolUseBlock,
-    toolCalls: ToolCallRecord[],
     signal: AbortSignal,
     log: Logger,
     onEvent?: (event: ExecutorEvent) => void,
-  ): Promise<ToolResultBlockParam> {
+  ): Promise<ToolCallRecord> {
     const args = asArgs(use.input);
     // Arguments can carry whatever the user typed, so they stay out of the
     // default log level.
@@ -473,12 +508,9 @@ export class AgentExecutor {
       log.warn({ err, tool: use.name, code: error.code }, "MCP tool call failed");
       record = { name: use.name, input: args, output: JSON.stringify(error), error };
     }
-    toolCalls.push(record);
-    const isError = record.error !== undefined;
-    onEvent?.({ type: "tool_result", name: use.name, isError });
-    // The API rejects an empty tool_result, and `output` is never empty: a
-    // successful call falls back to a placeholder, a failed one to the JSON.
-    return { type: "tool_result", tool_use_id: use.id, content: record.output, is_error: isError };
+    onEvent?.({ type: "tool_result", name: use.name, isError: record.error !== undefined });
+
+    return record;
   }
 
   /** Turns the final model response into the result, handling every stop reason. */

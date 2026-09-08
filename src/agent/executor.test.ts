@@ -466,7 +466,7 @@ describe("AgentExecutor.run", () => {
     expect(rolesPerCall).toEqual([["user"], ["user", "assistant"]]);
   });
 
-  it("stops handing tool output to the model once the run's budget is spent", async () => {
+  it("stops carrying tool output once the run's budget is spent, artifact included", async () => {
     // Three calls in one response, each answering with half the budget.
     const create = vi
       .fn()
@@ -485,7 +485,7 @@ describe("AgentExecutor.run", () => {
     const big = "x".repeat(60);
     const mcp = fakeMcp({ callTool: vi.fn().mockResolvedValue(big) });
 
-    await buildExecutor(create, mcp, { maxToolResultChars: 100 }).run("q");
+    const result = await buildExecutor(create, mcp, { maxToolResultChars: 100 }).run("q");
 
     const results = (paramsOfCall(create, 1) as { messages: { content: unknown }[] }).messages
       .flatMap((m) => (Array.isArray(m.content) ? m.content : []))
@@ -499,6 +499,20 @@ describe("AgentExecutor.run", () => {
       expect.stringContaining("budget is spent"),
       expect.stringContaining("budget is spent"),
     ]);
+
+    // And the artifact carries no more than the model was handed. Half of what
+    // the budget is for is the copy kept per task for as long as the task is
+    // kept, and that half was exempt from it: the output the model was spared
+    // was retained in full anyway, so a run making a hundred large calls cost
+    // the memory the limit says it may not.
+    expect(result.toolCalls.map((c) => c.output)).toEqual([
+      big,
+      expect.stringContaining("budget is spent"),
+      expect.stringContaining("budget is spent"),
+    ]);
+    // What was dropped is named, so a reader can tell a tool that answered
+    // nothing from one whose answer did not fit.
+    expect(result.toolCalls[1]?.output).toContain("60 characters");
   });
 
   it("does not spend the tool budget on pauses", async () => {
