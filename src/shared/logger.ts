@@ -1,6 +1,8 @@
 import { pino } from "pino";
 
-const level = process.env.LOG_LEVEL ?? "info";
+// `||` rather than `??`: a `LOG_LEVEL=` line left blank in .env would otherwise
+// hand pino an empty level name and crash on the first log call.
+const level = process.env.LOG_LEVEL || "info";
 
 export function createLogger(name: string) {
   return pino({

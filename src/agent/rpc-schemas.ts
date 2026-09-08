@@ -40,10 +40,9 @@ export const messageSendParamsSchema = z.object({
     // shape but not that precondition, so it used to pass validation and then
     // throw inside the handler - reported as -32603 "Internal error" and logged
     // as a server fault, when the request was simply unusable.
-    .refine(
-      (m) => m.parts.some((part) => part.kind === "text" && part.text.trim() !== ""),
-      { message: "params.message.parts must contain at least one non-empty text part" },
-    ),
+    .refine((m) => m.parts.some((part) => part.kind === "text" && part.text.trim() !== ""), {
+      message: "params.message.parts must contain at least one non-empty text part",
+    }),
 });
 
 export const tasksGetParamsSchema = z.object({
@@ -53,6 +52,9 @@ export const tasksGetParamsSchema = z.object({
     message: "params.id must be a non-empty string",
   }),
 });
+
+/** `tasks/cancel` names a task the same way `tasks/get` does. */
+export const tasksCancelParamsSchema = tasksGetParamsSchema;
 
 export type MessageSendParamsInput = z.infer<typeof messageSendParamsSchema>;
 export type TasksGetParamsInput = z.infer<typeof tasksGetParamsSchema>;

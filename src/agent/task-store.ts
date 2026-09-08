@@ -14,14 +14,98 @@ import type { Artifact, Message, Task, TaskState } from "../shared/types.js";
 const ACTIVE_STATES: ReadonlySet<TaskState> = new Set<TaskState>(["submitted", "working"]);
 
 /**
+ * Legal transitions of the A2A task lifecycle as this agent drives it.
+ *
+ *   submitted ──► working ──► completed | failed | canceled
+ *       │            │
+ *       │            └──► input-required ──► working | completed | failed | canceled
+ *       └──► completed | failed | canceled      (a task can end before it starts)
+ *
+ * Terminal states have no exits. `setStatus` rejects anything else, so a bug
+ * - or a late `tasks/cancel` racing a completion - cannot resurrect a finished
+ * task or record a state the history does not explain.
+ */
+const TRANSITIONS: Readonly<Record<TaskState, readonly TaskState[]>> = {
+  submitted: ["working", "completed", "failed", "canceled"],
+  working: ["completed", "failed", "canceled", "input-required"],
+  "input-required": ["working", "completed", "failed", "canceled"],
+  completed: [],
+  failed: [],
+  canceled: [],
+};
+
+export const TERMINAL_STATES: ReadonlySet<TaskState> = new Set<TaskState>([
+  "completed",
+  "failed",
+  "canceled",
+]);
+
+/** Free-form annotations stored with a task, e.g. the request that created it. */
+export type TaskMetadata = Record<string, unknown>;
+
+export function canTransition(from: TaskState, to: TaskState): boolean {
+  return TRANSITIONS[from].includes(to);
+}
+
+/** Whether a task in this state is still being processed by a request. */
+export function isActiveState(state: TaskState): boolean {
+  return ACTIVE_STATES.has(state);
+}
+
+/**
+ * Retention policy, as two pure predicates.
+ *
+ * They live here rather than inside a store so that every implementation -
+ * in-memory today, SQLite next to it - answers "may I drop this task?" the same
+ * way. The alternative is two copies of a rule whose whole point is that a task
+ * being worked on right now must survive it.
+ */
+export function isExpiredAt(createdAt: number, now: number, ttlMs: number): boolean {
+  if (ttlMs <= 0) return false;
+  return now - createdAt > ttlMs;
+}
+
+export function isProtectedAt(
+  state: TaskState,
+  createdAt: number,
+  now: number,
+  activeGraceMs: number,
+): boolean {
+  if (!isActiveState(state)) return false;
+  if (activeGraceMs <= 0) return true;
+  return now - createdAt <= activeGraceMs;
+}
+
+/** Thrown by `setStatus` for a transition the lifecycle does not allow. */
+export class InvalidTaskTransition extends Error {
+  constructor(
+    readonly taskId: string,
+    readonly from: TaskState,
+    readonly to: TaskState,
+  ) {
+    super(`Task ${taskId} cannot go from ${from} to ${to}`);
+    this.name = "InvalidTaskTransition";
+  }
+}
+
+/** Thrown when a task id names nothing the store holds (or holds any more). */
+export class UnknownTask extends Error {
+  constructor(readonly taskId: string) {
+    super(`Unknown task ${taskId}`);
+    this.name = "UnknownTask";
+  }
+}
+
+/**
  * How long an unfinished task keeps that exemption.
  *
- * The exemption cannot be open-ended. `executor.run()` has no timeout of its
- * own, so a hung upstream call leaves a task in `working` forever; if that state
- * blocked eviction indefinitely, anyone able to make requests hang could pin
- * unbounded memory — the exact failure this store exists to prevent, reached by
- * a different route. Past this age an unfinished task is treated as abandoned
- * and becomes evictable like any other.
+ * The exemption is bounded by default. `executor.run()` has a deadline of its
+ * own (A2A_EXECUTOR_TIMEOUT_MS), so a hung upstream call fails the task rather
+ * than leaving it in `working`; this grace period is the second line of
+ * defence for the case where that deadline is disabled or something else keeps
+ * a task unfinished. Past this age an unfinished task is treated as abandoned
+ * and becomes evictable like any other. `0` removes the bound: an unfinished
+ * task is then never evicted - see `isProtected`.
  *
  * Eviction is lazy: it runs on `create()`, on a terminal `setStatus()` and on
  * `get()`, never on a timer. So the bound is "at most max(ttlMs, activeGraceMs)
@@ -51,7 +135,8 @@ export interface TaskStoreOptions {
   ttlMs?: number;
   /**
    * How long an unfinished task is exempt from eviction, in ms. Default 1 hour.
-   * `0` removes the exemption entirely. See DEFAULT_ACTIVE_GRACE_MS.
+   * `0` means the exemption never lapses: an unfinished task is never evicted.
+   * See DEFAULT_ACTIVE_GRACE_MS.
    */
   activeGraceMs?: number;
   /** Injectable clock, for tests. Defaults to `Date.now`. */
@@ -59,8 +144,55 @@ export interface TaskStoreOptions {
 }
 
 /**
- * In-memory task store. Real deployments would back this with Redis or a
- * database so that long-running tasks survive restarts and can be resumed.
+ * What the A2A layer needs of a task store, and all it may assume.
+ *
+ * The server talks to this rather than to a class, so the same request handlers
+ * drive the in-memory store, the SQLite one, or anything else added later
+ * (Redis, Postgres). Two rules every implementation owes the caller:
+ *
+ *   - the lifecycle is the one `canTransition` describes, so an illegal move
+ *     raises InvalidTaskTransition and an id nothing holds raises UnknownTask;
+ *   - retention never drops a task that is still being worked on, within the
+ *     bounds of `isProtectedAt`.
+ *
+ * A returned `Task` is a value, not a live handle: read it, do not keep it and
+ * expect later writes to show up in it. The in-memory store happens to hand
+ * back its own object, a persistent one hands back a fresh copy, and code that
+ * relied on the difference would work on one and not the other.
+ */
+export interface TaskStore {
+  create(opts: { contextId?: string; userMessage: Message; metadata?: TaskMetadata }): Task;
+  get(id: string): Task | undefined;
+  /** Every task of one conversation, oldest first, expired ones dropped. */
+  listByContext(contextId: string): Task[];
+  setStatus(id: string, state: TaskState, statusMessage?: Message): Task;
+  /** Moves a task to `canceled`; only `submitted` and `working` allow it. */
+  cancel(id: string, statusMessage?: Message): Task;
+  appendMessage(id: string, message: Message): Task;
+  setArtifacts(id: string, artifacts: Artifact[]): Task;
+  /**
+   * Records an answer as one change: the agent's message, the artifacts it
+   * produced and the move to `completed`.
+   *
+   * One operation rather than three calls, because a store that can fail
+   * mid-way must not leave the answer half-written. Split, a persistent store
+   * that accepted the history entry and then refused the artifacts left a task
+   * still `working` with the answer already in it - and the caller, seeing the
+   * write fail, marked it `failed`. That task then carried both: the failure
+   * the client is shown, and the answer `buildHistory` replays into every
+   * later turn of the conversation.
+   */
+  complete(id: string, message: Message, artifacts: Artifact[]): Task;
+  /** Tasks currently retained. Exposed for tests and metrics. */
+  readonly size: number;
+  /** Releases whatever the store holds open. A no-op for the in-memory one. */
+  close(): void;
+}
+
+/**
+ * In-memory task store: the default, and the right one for a single replica
+ * that can afford to lose tasks on restart. `SqliteTaskStore` is the
+ * alternative when they must survive one (A2A_TASK_STORE=sqlite).
  *
  * Retention is bounded. The map previously only ever grew: every `message/send`
  * inserted a task and nothing removed it, so an agent left running accumulated
@@ -76,7 +208,7 @@ export interface TaskStoreOptions {
  * state cannot pin memory for ever — see ACTIVE_STATES and
  * DEFAULT_ACTIVE_GRACE_MS.
  */
-export class TaskStore {
+export class InMemoryTaskStore implements TaskStore {
   private readonly tasks = new Map<string, Task>();
   /** Insertion time per task id, used for TTL expiry. */
   private readonly createdAt = new Map<string, number>();
@@ -92,7 +224,7 @@ export class TaskStore {
     this.clock = opts.clock ?? Date.now;
   }
 
-  create(opts: { contextId?: string; userMessage: Message }): Task {
+  create(opts: { contextId?: string; userMessage: Message; metadata?: TaskMetadata }): Task {
     this.evictExpired();
 
     const id = randomUUID();
@@ -104,6 +236,7 @@ export class TaskStore {
       status: { state: "submitted", timestamp: now() },
       history: [{ ...opts.userMessage, taskId: id, contextId }],
       artifacts: [],
+      ...(opts.metadata ? { metadata: opts.metadata } : {}),
     };
     this.tasks.set(id, task);
     this.createdAt.set(id, this.clock());
@@ -129,8 +262,16 @@ export class TaskStore {
     return task;
   }
 
+  /**
+   * Moves a task along the lifecycle. Throws InvalidTaskTransition for a move
+   * the state machine does not allow - including any move out of a terminal
+   * state and a move to the state the task is already in.
+   */
   setStatus(id: string, state: TaskState, statusMessage?: Message): Task {
     const task = this.expect(id);
+    if (!canTransition(task.status.state, state)) {
+      throw new InvalidTaskTransition(id, task.status.state, state);
+    }
     task.status = { state, timestamp: now(), message: statusMessage };
 
     // Reaching a terminal state is the moment a task becomes evictable, so the
@@ -139,11 +280,46 @@ export class TaskStore {
     // stayed overshot until the next `create()` — and if traffic stopped, for
     // good, leaving the map as large as peak concurrency with nothing to
     // reclaim it.
-    if (!ACTIVE_STATES.has(state)) {
+    if (!isActiveState(state)) {
       this.enforceSizeCap();
     }
 
     return task;
+  }
+
+  /**
+   * Every task of one conversation, oldest first, expired ones dropped.
+   *
+   * A2A groups turns by `contextId`: each message creates its own task, and the
+   * conversation is the tasks that share the id. This is what lets a later
+   * message see the earlier ones (see `history.ts`). A linear scan is right for
+   * a store bounded at `maxTasks` and held in a Map; the SQLite one indexes the
+   * column instead.
+   */
+  listByContext(contextId: string): Task[] {
+    const out: Task[] = [];
+    // A copy of the keys: `get` evicts expired tasks as it reads them.
+    for (const id of [...this.tasks.keys()]) {
+      const task = this.get(id);
+      if (task && task.contextId === contextId) out.push(task);
+    }
+    return out;
+  }
+
+  /**
+   * Moves a task to `canceled`, which only `submitted` and `working` allow.
+   *
+   * The state machine is the single source of truth for "cancelable", so a
+   * finished task raises InvalidTaskTransition here rather than being silently
+   * re-marked - the caller turns that into A2A's "task not cancelable". This
+   * only records the decision; stopping the work that is running for the task
+   * is the caller's job (see RunRegistry), and the two are deliberately
+   * separate: a task can be canceled in a replica that is not the one running
+   * it, and a run can be aborted for reasons that are not a cancellation.
+   */
+  cancel(id: string, statusMessage?: Message): Task {
+    if (!this.get(id)) throw new UnknownTask(id);
+    return this.setStatus(id, "canceled", statusMessage);
   }
 
   appendMessage(id: string, message: Message): Task {
@@ -158,10 +334,27 @@ export class TaskStore {
     return task;
   }
 
+  complete(id: string, message: Message, artifacts: Artifact[]): Task {
+    const task = this.expect(id);
+    // Before anything is written: a refused transition must not leave the
+    // answer in a task that never reached `completed`.
+    if (!canTransition(task.status.state, "completed")) {
+      throw new InvalidTaskTransition(id, task.status.state, "completed");
+    }
+
+    task.history.push({ ...message, taskId: id, contextId: task.contextId });
+    task.artifacts = artifacts;
+
+    return this.setStatus(id, "completed");
+  }
+
   /** Number of tasks currently retained. Exposed for tests and metrics. */
   get size(): number {
     return this.tasks.size;
   }
+
+  /** Nothing to release: the store is a Map. Here to satisfy the interface. */
+  close(): void {}
 
   /**
    * Mutations deliberately ignore the TTL: a task being worked on right now must
@@ -171,7 +364,7 @@ export class TaskStore {
    */
   private expect(id: string): Task {
     const t = this.tasks.get(id);
-    if (!t) throw new Error(`Unknown task ${id}`);
+    if (!t) throw new UnknownTask(id);
     return t;
   }
 
@@ -195,22 +388,22 @@ export class TaskStore {
   /**
    * Whether a task must survive eviction: it is still being executed, and has
    * not yet outlived the grace period that bounds that exemption.
+   *
+   * `activeGraceMs: 0` used to mean "no exemption at all", the opposite of
+   * every other `0` in this store's options, which disable a limit. With the
+   * cap or the ttl reached, an in-flight task was swept mid-run and the write
+   * of its own result threw. `0` now means the exemption has no time bound.
    */
   private isProtected(id: string, task: Task): boolean {
-    if (!isActive(task)) return false;
-    if (this.activeGraceMs <= 0) return false;
-
     const created = this.createdAt.get(id);
     if (created === undefined) return false;
-
-    return this.clock() - created <= this.activeGraceMs;
+    return isProtectedAt(task.status.state, created, this.clock(), this.activeGraceMs);
   }
 
   private isExpired(id: string): boolean {
-    if (this.ttlMs <= 0) return false;
     const created = this.createdAt.get(id);
     if (created === undefined) return false;
-    return this.clock() - created > this.ttlMs;
+    return isExpiredAt(created, this.clock(), this.ttlMs);
   }
 
   private delete(id: string): void {
@@ -249,10 +442,6 @@ export class TaskStore {
     }
     return undefined;
   }
-}
-
-function isActive(task: Task): boolean {
-  return ACTIVE_STATES.has(task.status.state);
 }
 
 function now(): string {

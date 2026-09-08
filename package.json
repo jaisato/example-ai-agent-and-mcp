@@ -5,7 +5,7 @@
   "description": "Example: a custom AI agent that exposes the A2A protocol and consumes an MCP server.",
   "type": "module",
   "engines": {
-    "node": ">=20.10"
+    "node": ">=22"
   },
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
@@ -25,6 +25,7 @@
   "dependencies": {
     "@anthropic-ai/sdk": "^0.117.1",
     "@modelcontextprotocol/sdk": "^1.0.4",
+    "better-sqlite3": "^13.0.3",
     "cors": "^2.8.6",
     "dotenv": "^16.4.5",
     "express": "^4.21.2",
@@ -35,6 +36,7 @@
   },
   "devDependencies": {
     "@eslint/js": "^9.39.5",
+    "@types/better-sqlite3": "^9.6.0",
     "@types/cors": "^2.8.19",
     "@types/express": "^5.0.0",
     "@types/node": "^22.20.1",
@@ -51,5 +53,12 @@
   },
   "overrides": {
     "esbuild": "^0.28.2"
-  }
+  },
+  "//": [
+    "overrides.esbuild: tsx (and vitest, via vite) declare esbuild ranges that still",
+    "resolve to releases covered by a security advisory, so `npm audit` flagged them",
+    "even though this project never runs esbuild's dev server. The override forces",
+    "the patched line for every dependant. Remove it once `npm ls esbuild` shows all",
+    "dependants requiring a patched release on their own."
+  ]
 }
