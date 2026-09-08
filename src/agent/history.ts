@@ -43,6 +43,10 @@ export interface ContextLimits {
  *     dropped. Replayed now it would merge into the next prompt, and that
  *     task's answer would stand as the answer to both - a conversation the
  *     model is told it had.
+ *   - **Exchanges that overlapped, as the branch they were.** A context is a
+ *     conversation, not a lock: two `message/send` calls on one context may be
+ *     in flight at once, and neither asker saw the other's answer. See
+ *     `branches()`.
  *
  * The result is a strictly alternating list that starts with a user turn and
  * ends with an agent one - consecutive same-role turns are merged, a leading
@@ -55,8 +59,18 @@ export function buildHistory(tasks: readonly Task[], limits: ContextLimits = {})
   const maxChars = limits.maxChars ?? DEFAULT_CONTEXT_MAX_CHARS;
   if (maxMessages <= 0 || maxChars <= 0) return [];
 
-  const merged = merge(tasks.flatMap(answered));
+  const exchanges = tasks
+    .map((task): Exchange => ({ task, turns: answered(task) }))
+    .filter((exchange) => exchange.turns.length > 0);
+
+  const merged = merge(branches(exchanges).flatMap(replay));
   return bound(merged, maxMessages, maxChars);
+}
+
+/** One task of the conversation and the turns it contributed to it. */
+interface Exchange {
+  task: Task;
+  turns: HistoryTurn[];
 }
 
 /**
@@ -71,6 +85,73 @@ function answered(task: Task): HistoryTurn[] {
   while (turns.at(-1)?.role === "user") turns.pop();
 
   return turns;
+}
+
+/**
+ * The exchanges split into runs that followed one another, so that ones which
+ * did not are not replayed as though they had.
+ *
+ * A context is a conversation, not a lock, and A2A gives every message its own
+ * task: two `message/send` calls on one context may be in flight at once, and
+ * neither asker saw the other's answer. Laid out one after the other they read
+ * as a chain, and the model resolves the second question against the first
+ * answer - "and the other one?" against something nobody had read when it was
+ * asked.
+ *
+ * An answer that landed before one asked earlier is the proof that the two
+ * overlapped: a question cannot have been a reply to an answer that had not
+ * happened yet. That is the evidence there is, because a task records when it
+ * last spoke and not when it was asked. An overlap this cannot prove is left
+ * as it stands, where reading the exchanges in order is at least one thing
+ * that might have happened - and the ordinary sequential conversation, which
+ * answers in the order it was asked, comes through untouched.
+ */
+function branches(exchanges: readonly Exchange[]): Exchange[][] {
+  const out: Exchange[][] = [];
+  let latest = Number.NEGATIVE_INFINITY;
+
+  for (const exchange of exchanges) {
+    const at = spokeAt(exchange.task);
+    const current = out.at(-1);
+
+    // Answered before something asked before it: the same branch, and `latest`
+    // stays what it was - it is already the later of the two.
+    if (current && at !== undefined && at < latest) {
+      current.push(exchange);
+      continue;
+    }
+
+    out.push([exchange]);
+    latest = at ?? Number.NEGATIVE_INFINITY;
+  }
+
+  return out;
+}
+
+/**
+ * A branch as turns: every question, then every answer, each in the order it
+ * happened. Merging folds the two runs into one turn of each role, which is
+ * what a branch was - several things asked, several things answered - rather
+ * than a chain none of the askers took part in.
+ *
+ * A branch of one is an ordinary exchange and comes through as it is.
+ */
+function replay(branch: readonly Exchange[]): HistoryTurn[] {
+  if (branch.length === 1) return branch[0]?.turns ?? [];
+
+  const asked = branch.flatMap((exchange) => exchange.turns.filter((t) => t.role === "user"));
+  const answers = [...branch]
+    .sort((a, b) => (spokeAt(a.task) ?? 0) - (spokeAt(b.task) ?? 0))
+    .flatMap((exchange) => exchange.turns.filter((t) => t.role === "assistant"));
+
+  return [...asked, ...answers];
+}
+
+/** When a task last said something, or undefined when it cannot say. */
+function spokeAt(task: Task): number | undefined {
+  const at = Date.parse(task.status.timestamp);
+
+  return Number.isNaN(at) ? undefined : at;
 }
 
 function toTurn(message: Message): HistoryTurn[] {

@@ -37,6 +37,11 @@ function turn(question: string, reply: string): Task {
   };
 }
 
+/** The same task, having answered at a given moment. */
+function answeredAt(task: Task, timestamp: string): Task {
+  return { ...task, status: { ...task.status, timestamp } };
+}
+
 function task(...history: Message[]): Task {
   return {
     kind: "task",
@@ -120,6 +125,57 @@ describe("buildHistory", () => {
     expect(history).toEqual([
       { role: "user", text: "answered" },
       { role: "assistant", text: "yes" },
+    ]);
+  });
+
+  /**
+   * Two message/send calls on one context can be in flight at once - a context
+   * is a conversation, not a lock - and the second asker had not seen the
+   * first answer, because it did not exist yet. Replayed as question, answer,
+   * question, answer, the model is told the second question was a reply to the
+   * first answer: it resolves "and the other one?" against something nobody
+   * had read. An answer that landed before one asked earlier is the proof that
+   * the two overlapped.
+   */
+  it("does not present two overlapping exchanges as one following the other", () => {
+    const first = answeredAt(turn("first?", "one"), "2024-01-01T00:00:02.000Z");
+    const second = answeredAt(turn("second?", "two"), "2024-01-01T00:00:01.000Z");
+
+    // Both questions, then both answers, each in the order it happened: what a
+    // branch in a conversation is, rather than a chain neither asker took part
+    // in. Merging the same-role runs is what turns it into two turns.
+    expect(buildHistory([first, second])).toEqual([
+      { role: "user", text: "first?\nsecond?" },
+      { role: "assistant", text: "two\none" },
+    ]);
+  });
+
+  it("keeps an exchange that followed the branch out of it", () => {
+    const first = answeredAt(turn("first?", "one"), "2024-01-01T00:00:02.000Z");
+    const second = answeredAt(turn("second?", "two"), "2024-01-01T00:00:01.000Z");
+    const third = answeredAt(turn("third?", "three"), "2024-01-01T00:00:03.000Z");
+
+    expect(buildHistory([first, second, third])).toEqual([
+      { role: "user", text: "first?\nsecond?" },
+      { role: "assistant", text: "two\none" },
+      { role: "user", text: "third?" },
+      { role: "assistant", text: "three" },
+    ]);
+  });
+
+  /**
+   * And exchanges that answered in the order they were asked are a sequence,
+   * which is the ordinary case and reads exactly as it did.
+   */
+  it("leaves a conversation that never overlapped alone", () => {
+    const first = answeredAt(turn("first?", "one"), "2024-01-01T00:00:01.000Z");
+    const second = answeredAt(turn("second?", "two"), "2024-01-01T00:00:02.000Z");
+
+    expect(buildHistory([first, second])).toEqual([
+      { role: "user", text: "first?" },
+      { role: "assistant", text: "one" },
+      { role: "user", text: "second?" },
+      { role: "assistant", text: "two" },
     ]);
   });
 
