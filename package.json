@@ -52,13 +52,19 @@
     "vitest": "^4.1.10"
   },
   "overrides": {
-    "esbuild": "^0.28.2"
+    "esbuild": "^0.28.2",
+    "qs": "^6.16.0"
   },
   "//": [
     "overrides.esbuild: tsx (and vitest, via vite) declare esbuild ranges that still",
     "resolve to releases covered by a security advisory, so `npm audit` flagged them",
     "even though this project never runs esbuild's dev server. The override forces",
     "the patched line for every dependant. Remove it once `npm ls esbuild` shows all",
-    "dependants requiring a patched release on their own."
+    "dependants requiring a patched release on their own.",
+    "overrides.qs: express 4 and body-parser 1 pin qs to ~6.15, and 6.15.3 is the last",
+    "release of two advisories (array-limit bypass, isBuffer DoS) fixed in 6.16.0, which",
+    "no express 4 release requires yet. The query parser is what every request goes",
+    "through, so the patched line is forced for every dependant. Remove it once",
+    "`npm ls qs` shows express and body-parser requiring 6.16 on their own."
   ]
 }
