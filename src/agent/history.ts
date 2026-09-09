@@ -122,8 +122,8 @@ function split(turns: readonly HistoryTurn[]): { question: HistoryTurn[]; answer
  * records both moments: when it was asked, which the store keeps, and when it
  * last spoke, which its status does. So the exchanges are taken in the order
  * they were asked, and before each question come the answers that had landed
- * by then, in the order they landed; an answer nobody had seen yet waits for
- * the first question whose asker had, or for the end. A conversation that
+ * strictly before it, in the order they landed; an answer nobody had seen yet
+ * waits for the first question whose asker had, or for the end. A conversation that
  * answers in the order it was asked comes through untouched; two questions in
  * flight at once come out as the branch they were - both questions, then both
  * answers; and a reply to one of them, asked after its answer while the other
@@ -145,7 +145,12 @@ function interleave(exchanges: readonly Exchange[]): HistoryTurn[] {
   };
 
   for (const exchange of [...exchanges].sort((a, b) => a.askedAt - b.askedAt)) {
-    replay((spokeAt) => spokeAt !== undefined && spokeAt <= exchange.askedAt);
+    // Strictly before. Both moments are millisecond clocks, so an answer
+    // stamped in the same millisecond as a question may have landed after it
+    // was asked: equal stamps prove nothing, and of the two ways to read them
+    // wrong, telling the model an asker had seen an answer they had not is
+    // the one this exists to avoid. A tie is read as not seen.
+    replay((spokeAt) => spokeAt !== undefined && spokeAt < exchange.askedAt);
     out.push(...exchange.question);
     open.push(exchange);
   }

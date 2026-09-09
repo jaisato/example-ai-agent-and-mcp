@@ -254,6 +254,21 @@ describe("buildHistory", () => {
     ]);
   });
 
+  it("does not take an answer stamped in the same millisecond as a question for one its asker had seen", () => {
+    // Both clocks count milliseconds: equal stamps say nothing about which
+    // came first, and the safer reading is that the asker had not seen it.
+    const first = answeredAt(turn("first?", "one"), "2024-01-01T00:00:01.000Z");
+    const second = askedAt(
+      answeredAt(turn("second?", "two"), "2024-01-01T00:00:02.000Z"),
+      "2024-01-01T00:00:01.000Z",
+    );
+
+    expect(buildHistory([first, second])).toEqual([
+      { role: "user", text: "first?\nsecond?" },
+      { role: "assistant", text: "one\ntwo" },
+    ]);
+  });
+
   it("holds an answer whose moment cannot be read until the end", () => {
     // No moment, no proof anybody had seen it: it is replayed last.
     const undated = answeredAt(turn("first?", "one"), "not a date");
