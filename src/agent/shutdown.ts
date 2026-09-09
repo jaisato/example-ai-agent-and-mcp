@@ -79,6 +79,28 @@ async function run(signal: string, deps: ShutdownDeps): Promise<void> {
     }));
 
   /**
+   * One close of the store, from whichever path gets there first.
+   *
+   * It was the graceful path's last step, behind its wait for the MCP child,
+   * and the hard stop waits for that same child only as long as its own short
+   * grace: a child slower than the grace meant `exit(1)` landed first, and
+   * `process.exit` runs nothing still queued behind it. A SQLite store then
+   * missed its clean close - the WAL left for the next open to recover - on
+   * exactly the shutdowns that were already going badly. Closed here from both
+   * paths, and once: a persistent store does not take a second close kindly.
+   */
+  let storeClosed = false;
+  const closeStore = (): void => {
+    if (storeClosed) return;
+    storeClosed = true;
+    try {
+      tasks?.close();
+    } catch (err) {
+      logger.warn({ err }, "closing the task store failed");
+    }
+  };
+
+  /**
    * The hard stop still takes the MCP child down before it goes.
    *
    * Node does not terminate a spawned child when its parent exits, so a server
@@ -89,7 +111,8 @@ async function run(signal: string, deps: ShutdownDeps): Promise<void> {
    *
    * Bounded in its turn, because this path is reached exactly when something is
    * refusing to finish, and waiting on the child would be one more thing to
-   * hang on. The exit happens either way, and with code 1.
+   * hang on. The exit happens either way, and with code 1 - and the store is
+   * closed before it, whether or not the child made it.
    */
   const stopMcpThenExit = async (): Promise<void> => {
     let giveUp: ReturnType<typeof setTimeout> | undefined;
@@ -100,6 +123,7 @@ async function run(signal: string, deps: ShutdownDeps): Promise<void> {
     await Promise.race([stopMcp(), grace]);
 
     clearTimeout(giveUp);
+    closeStore();
     finish(1);
   };
 
@@ -121,11 +145,7 @@ async function run(signal: string, deps: ShutdownDeps): Promise<void> {
   await stopMcp();
   // Last: a persistent store has a file handle and a WAL to check-point, and
   // nothing may still be mid-write by the time it goes.
-  try {
-    tasks?.close();
-  } catch (err) {
-    logger.warn({ err }, "closing the task store failed");
-  }
+  closeStore();
   clearTimeout(hardStop);
 
   // The deadline passed, so this is the tail of a shutdown that already failed:
