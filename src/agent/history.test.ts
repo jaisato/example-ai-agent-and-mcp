@@ -5,6 +5,10 @@ import {
   DEFAULT_CONTEXT_MAX_MESSAGES,
 } from "./history.js";
 import type { Message, Part, Task } from "../shared/types.js";
+import type { ConversationTask } from "./task-store.js";
+
+/** When every fixture answers unless told otherwise; questions are asked just after it. */
+const ANSWERED = "2024-01-01T00:00:00.000Z";
 
 let seq = 0;
 
@@ -17,12 +21,12 @@ function text(role: "user" | "agent", body: string): Message {
 }
 
 /** A finished task: one question, one answer, and the tool trace it produced. */
-function turn(question: string, reply: string): Task {
-  return {
+function turn(question: string, reply: string): ConversationTask {
+  return asked({
     kind: "task",
     id: `t${seq++}`,
     contextId: "ctx",
-    status: { state: "completed", timestamp: "2024-01-01T00:00:00.000Z" },
+    status: { state: "completed", timestamp: ANSWERED },
     history: [text("user", question), text("agent", reply)],
     artifacts: [
       {
@@ -34,23 +38,40 @@ function turn(question: string, reply: string): Task {
         ],
       },
     ],
-  };
+  });
 }
 
-/** The same task, having answered at a given moment. */
-function answeredAt(task: Task, timestamp: string): Task {
-  return { ...task, status: { ...task.status, timestamp } };
-}
-
-function task(...history: Message[]): Task {
-  return {
+function task(...history: Message[]): ConversationTask {
+  return asked({
     kind: "task",
     id: `t${seq++}`,
     contextId: "ctx",
-    status: { state: "completed", timestamp: "2024-01-01T00:00:00.000Z" },
+    status: { state: "completed", timestamp: ANSWERED },
     history,
     artifacts: [],
+  });
+}
+
+/**
+ * A task as the store hands it over, with the moment it was asked: after every
+ * default answer, and a millisecond later for each fixture, so fixtures read
+ * in order unless a test says when they were asked.
+ */
+function asked(task: Task): ConversationTask {
+  return { task, askedAt: Date.parse(ANSWERED) + seq };
+}
+
+/** The same exchange, having answered at a given moment. */
+function answeredAt(exchange: ConversationTask, timestamp: string): ConversationTask {
+  return {
+    ...exchange,
+    task: { ...exchange.task, status: { ...exchange.task.status, timestamp } },
   };
+}
+
+/** The same exchange, asked at a given moment. */
+function askedAt(exchange: ConversationTask, timestamp: string): ConversationTask {
+  return { ...exchange, askedAt: Date.parse(timestamp) };
 }
 
 describe("buildHistory", () => {
@@ -100,6 +121,20 @@ describe("buildHistory", () => {
     ]);
   });
 
+  it("keeps the turns of one task in their own order", () => {
+    // A task that went back and forth is replayed as it went, not as its
+    // questions and then its answers.
+    const history = buildHistory([
+      task(text("user", "one?"), text("agent", "1"), text("user", "two?"), text("agent", "2")),
+    ]);
+    expect(history).toEqual([
+      { role: "user", text: "one?" },
+      { role: "assistant", text: "1" },
+      { role: "user", text: "two?" },
+      { role: "assistant", text: "2" },
+    ]);
+  });
+
   /**
    * A task that failed or was canceled asked something and never said anything
    * back. The executor that ran the next task did not see that prompt either -
@@ -134,8 +169,8 @@ describe("buildHistory", () => {
    * first answer, because it did not exist yet. Replayed as question, answer,
    * question, answer, the model is told the second question was a reply to the
    * first answer: it resolves "and the other one?" against something nobody
-   * had read. An answer that landed before one asked earlier is the proof that
-   * the two overlapped.
+   * had read. Both were asked before either was answered, and that is what
+   * says they overlapped.
    */
   it("does not present two overlapping exchanges as one following the other", () => {
     const first = answeredAt(turn("first?", "one"), "2024-01-01T00:00:02.000Z");
@@ -150,10 +185,13 @@ describe("buildHistory", () => {
     ]);
   });
 
-  it("keeps an exchange that followed the branch out of it", () => {
+  it("keeps an exchange asked after both answers had landed out of the branch", () => {
     const first = answeredAt(turn("first?", "one"), "2024-01-01T00:00:02.000Z");
     const second = answeredAt(turn("second?", "two"), "2024-01-01T00:00:01.000Z");
-    const third = answeredAt(turn("third?", "three"), "2024-01-01T00:00:03.000Z");
+    const third = askedAt(
+      answeredAt(turn("third?", "three"), "2024-01-01T00:00:03.000Z"),
+      "2024-01-01T00:00:02.500Z",
+    );
 
     expect(buildHistory([first, second, third])).toEqual([
       { role: "user", text: "first?\nsecond?" },
@@ -164,18 +202,69 @@ describe("buildHistory", () => {
   });
 
   /**
-   * And exchanges that answered in the order they were asked are a sequence,
+   * A reply stays a reply. With one exchange still open, a second one is
+   * answered and the user replies to that answer: the reply was asked after
+   * the answer it replies to, and while the first exchange was still open.
+   * Grouping by "answered before something asked earlier" folded all three
+   * into one branch - every question, then every answer - and the model was
+   * told the reply had been asked before the answer it replies to existed.
+   */
+  it("keeps a reply after the answer it replied to while an older exchange is still open", () => {
+    const slow = askedAt(
+      answeredAt(turn("slow?", "slow answer"), "2024-01-01T00:00:10.000Z"),
+      "2024-01-01T00:00:00.000Z",
+    );
+    const quick = askedAt(
+      answeredAt(turn("quick?", "quick answer"), "2024-01-01T00:00:02.000Z"),
+      "2024-01-01T00:00:01.000Z",
+    );
+    const reply = askedAt(
+      answeredAt(turn("and then?", "then this"), "2024-01-01T00:00:04.000Z"),
+      "2024-01-01T00:00:03.000Z",
+    );
+
+    const expected = [
+      { role: "user", text: "slow?\nquick?" },
+      { role: "assistant", text: "quick answer" },
+      { role: "user", text: "and then?" },
+      { role: "assistant", text: "then this\nslow answer" },
+    ];
+    expect(buildHistory([slow, quick, reply])).toEqual(expected);
+    // The order the store hands the tasks over in does not matter: when each
+    // was asked does.
+    expect(buildHistory([quick, reply, slow])).toEqual(expected);
+  });
+
+  /**
+   * And exchanges that answered before the next was asked are a sequence,
    * which is the ordinary case and reads exactly as it did.
    */
   it("leaves a conversation that never overlapped alone", () => {
     const first = answeredAt(turn("first?", "one"), "2024-01-01T00:00:01.000Z");
-    const second = answeredAt(turn("second?", "two"), "2024-01-01T00:00:02.000Z");
+    const second = askedAt(
+      answeredAt(turn("second?", "two"), "2024-01-01T00:00:02.000Z"),
+      "2024-01-01T00:00:01.500Z",
+    );
 
     expect(buildHistory([first, second])).toEqual([
       { role: "user", text: "first?" },
       { role: "assistant", text: "one" },
       { role: "user", text: "second?" },
       { role: "assistant", text: "two" },
+    ]);
+  });
+
+  it("holds an answer whose moment cannot be read until the end", () => {
+    // No moment, no proof anybody had seen it: it is replayed last.
+    const undated = answeredAt(turn("first?", "one"), "not a date");
+    const second = askedAt(
+      answeredAt(turn("second?", "two"), "2024-01-01T00:00:02.000Z"),
+      "2024-01-01T00:00:01.000Z",
+    );
+
+    expect(buildHistory([undated, second])).toEqual([
+      { role: "user", text: "first?\nsecond?" },
+      { role: "assistant", text: "two\none" },
     ]);
   });
 

@@ -10,6 +10,7 @@ import {
   isExpiredAt,
   isProtectedAt,
   UnknownTask,
+  type ConversationTask,
   type TaskMetadata,
   type TaskStore,
   type TaskStoreOptions,
@@ -194,14 +195,14 @@ export class SqliteTaskStore implements TaskStore {
     return toTask(row);
   }
 
-  listByContext(contextId: string): Task[] {
-    const out: Task[] = [];
+  listByContext(contextId: string): ConversationTask[] {
+    const out: ConversationTask[] = [];
     for (const row of this.stmts.byContext.all(contextId)) {
       if (this.isExpired(row) && !this.isProtected(row)) {
         this.stmts.delete.run(row.id);
         continue;
       }
-      out.push(toTask(row));
+      out.push({ task: toTask(row), askedAt: row.created_at });
     }
     return out;
   }
