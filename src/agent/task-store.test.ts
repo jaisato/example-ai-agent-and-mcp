@@ -592,7 +592,10 @@ function contract(open: OpenStore) {
       store.create({ contextId: "ctx-b", userMessage: userMessage("other conversation") });
       const second = store.create({ contextId: "ctx-a", userMessage: userMessage("two") });
 
-      expect(store.listByContext("ctx-a").map((t) => t.id)).toEqual([first.id, second.id]);
+      expect(store.listByContext("ctx-a").map((entry) => entry.task.id)).toEqual([
+        first.id,
+        second.id,
+      ]);
       expect(store.listByContext("ctx-b")).toHaveLength(1);
     });
 
@@ -608,7 +611,7 @@ function contract(open: OpenStore) {
       clockValue += 1_000;
       const fresh = store.create({ contextId: "ctx", userMessage: userMessage("fresh") });
 
-      expect(store.listByContext("ctx").map((t) => t.id)).toEqual([fresh.id]);
+      expect(store.listByContext("ctx").map((entry) => entry.task.id)).toEqual([fresh.id]);
     });
 
     it("groups every task created without a contextId under its own", () => {
@@ -616,7 +619,7 @@ function contract(open: OpenStore) {
       const a = store.create({ userMessage: userMessage() });
       const b = store.create({ userMessage: userMessage() });
       expect(a.contextId).not.toBe(b.contextId);
-      expect(store.listByContext(a.contextId).map((t) => t.id)).toEqual([a.id]);
+      expect(store.listByContext(a.contextId).map((entry) => entry.task.id)).toEqual([a.id]);
     });
   });
 }
@@ -647,7 +650,7 @@ describe("SqliteTaskStore persistence", () => {
     expect(stored?.status.state).toBe("completed");
     expect(stored?.history).toHaveLength(2);
     expect(stored?.artifacts).toHaveLength(1);
-    expect(reopened.listByContext("ctx").map((t) => t.id)).toEqual([task.id]);
+    expect(reopened.listByContext("ctx").map((entry) => entry.task.id)).toEqual([task.id]);
   });
 
   it("creates the file and the directory holding it", () => {

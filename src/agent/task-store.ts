@@ -160,11 +160,24 @@ export interface TaskStoreOptions {
  * back its own object, a persistent one hands back a fresh copy, and code that
  * relied on the difference would work on one and not the other.
  */
+/**
+ * A task as one exchange of a conversation: the task, and when it was asked.
+ *
+ * `Task.status.timestamp` says when a task last spoke; nothing on the wire
+ * says when it was created, and the store is what knows. `buildHistory` needs
+ * both to tell a reply to an answer from a question asked alongside it.
+ */
+export interface ConversationTask {
+  task: Task;
+  /** Milliseconds since the epoch, on the store's clock. */
+  askedAt: number;
+}
+
 export interface TaskStore {
   create(opts: { contextId?: string; userMessage: Message; metadata?: TaskMetadata }): Task;
   get(id: string): Task | undefined;
-  /** Every task of one conversation, oldest first, expired ones dropped. */
-  listByContext(contextId: string): Task[];
+  /** Every task of one conversation, oldest first, expired ones dropped, with when each was asked. */
+  listByContext(contextId: string): ConversationTask[];
   setStatus(id: string, state: TaskState, statusMessage?: Message): Task;
   /** Moves a task to `canceled`; only `submitted` and `working` allow it. */
   cancel(id: string, statusMessage?: Message): Task;
@@ -296,12 +309,14 @@ export class InMemoryTaskStore implements TaskStore {
    * a store bounded at `maxTasks` and held in a Map; the SQLite one indexes the
    * column instead.
    */
-  listByContext(contextId: string): Task[] {
-    const out: Task[] = [];
+  listByContext(contextId: string): ConversationTask[] {
+    const out: ConversationTask[] = [];
     // A copy of the keys: `get` evicts expired tasks as it reads them.
     for (const id of [...this.tasks.keys()]) {
       const task = this.get(id);
-      if (task && task.contextId === contextId) out.push(task);
+      if (task && task.contextId === contextId) {
+        out.push({ task, askedAt: this.createdAt.get(id) ?? 0 });
+      }
     }
     return out;
   }

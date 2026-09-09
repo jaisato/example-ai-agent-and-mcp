@@ -295,6 +295,58 @@ describe("createShutdown", () => {
     expect((await outcome).answered).toBe(false);
   });
 
+  /**
+   * The store is closed on the forced path too, not only on the tidy one.
+   *
+   * Closing it was the graceful path's last step, behind `await stopMcp()`,
+   * and the hard stop raced that same stop against a short grace before
+   * exiting: a child that took longer than the grace to go meant `exit(1)`
+   * came first, and `process.exit` runs nothing that was still queued behind
+   * it. A SQLite store then lost its clean close - its WAL left for the next
+   * open to recover - precisely on the shutdowns that were already going
+   * badly, while the docblock promised the store especially would be seen to.
+   */
+  it("closes the task store before the forced exit as well", async () => {
+    const { server, base, run } = await liveServer();
+    servers.push(server);
+    const order: string[] = [];
+    const exit = vi.fn(() => {
+      order.push("exit");
+    });
+    const close = vi.fn(() => {
+      order.push("close");
+    });
+    let calls = 0;
+    // A child that takes longer to stop than the hard stop is willing to wait.
+    const stop = vi.fn(() =>
+      ++calls === 1 ? new Promise<void>((resolve) => setTimeout(resolve, 300)) : Promise.resolve(),
+    );
+
+    const outcome = fetch(`${base}/`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: RPC_BODY,
+    }).then(
+      () => ({ answered: true as const }),
+      (err: unknown) => ({ answered: false as const, err }),
+    );
+    await vi.waitFor(() => expect(run).toHaveBeenCalled());
+
+    void createShutdown({
+      server,
+      mcp: { stop },
+      tasks: { close },
+      logger: makeLogger(),
+      timeoutMs: 20,
+      exit,
+    })("SIGTERM");
+
+    await vi.waitFor(() => expect(exit).toHaveBeenCalledWith(1), { timeout: 2_000 });
+    expect(close).toHaveBeenCalledTimes(1);
+    expect(order.indexOf("close")).toBeLessThan(order.indexOf("exit"));
+    expect((await outcome).answered).toBe(false);
+  });
+
   /** And it is still bounded: a child that will not go does not hold the exit. */
   it("exits anyway when the MCP child will not stop", async () => {
     const { server, base, run } = await liveServer();

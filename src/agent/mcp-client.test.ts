@@ -839,6 +839,37 @@ describe("McpToolClient", () => {
     expect(mcp.isHealthy()).toBe(false);
   });
 
+  /**
+   * But it does not wait for one for ever. A server that is spawned and then
+   * says nothing leaves the SDK waiting on `initialize`, so the wait above
+   * never ended: shutdown hung on a handshake that was never going to finish,
+   * the supervisor eventually gave up on the agent, and the child it had
+   * spawned outlived both - the very outcome the wait exists to prevent.
+   */
+  it("gives up on a handshake that never finishes, and kills its child", async () => {
+    vi.useFakeTimers();
+    const kill = vi.fn();
+    const transport = fakeTransport(null, 4242);
+    const silent = fakeClient({ connect: vi.fn(() => new Promise<void>(() => undefined)) });
+    const { mcp, logger } = makeMcp({ clients: [silent], transport, stopTimeoutMs: 20, kill });
+
+    // start() does not settle either: the handshake is what it waits for.
+    void mcp.start().catch(() => undefined);
+    await vi.advanceTimersByTimeAsync(0);
+
+    let returned = false;
+    void mcp.stop().then(() => {
+      returned = true;
+    });
+    await vi.advanceTimersByTimeAsync(20);
+
+    expect(returned).toBe(true);
+    expect(kill).toHaveBeenCalledWith(4242, "SIGKILL");
+    expect(transport.close).toHaveBeenCalledOnce();
+    expect(logger.warn).toHaveBeenCalledWith({ pid: 4242 }, expect.stringMatching(/handshake/));
+    expect(mcp.isHealthy()).toBe(false);
+  });
+
   it("kills the child when it does not exit within the stop timeout", async () => {
     const kill = vi.fn();
     const client = fakeClient({ close: vi.fn(() => new Promise<void>(() => undefined)) });

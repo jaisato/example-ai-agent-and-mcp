@@ -1,5 +1,6 @@
 import type { Message, Task } from "../shared/types.js";
 import type { HistoryTurn } from "./executor.js";
+import type { ConversationTask } from "./task-store.js";
 
 /** Prior turns loaded into a model call by default. `0` turns continuity off. */
 export const DEFAULT_CONTEXT_MAX_MESSAGES = 20;
@@ -43,6 +44,10 @@ export interface ContextLimits {
  *     dropped. Replayed now it would merge into the next prompt, and that
  *     task's answer would stand as the answer to both - a conversation the
  *     model is told it had.
+ *   - **Each question after the answers its asker had seen.** A context is a
+ *     conversation, not a lock: two `message/send` calls on one context may be
+ *     in flight at once, and neither asker saw the other's answer. See
+ *     `interleave()`.
  *
  * The result is a strictly alternating list that starts with a user turn and
  * ends with an agent one - consecutive same-role turns are merged, a leading
@@ -50,13 +55,34 @@ export interface ContextLimits {
  * the new user message after it and the Messages API requires roles to
  * alternate.
  */
-export function buildHistory(tasks: readonly Task[], limits: ContextLimits = {}): HistoryTurn[] {
+export function buildHistory(
+  tasks: readonly ConversationTask[],
+  limits: ContextLimits = {},
+): HistoryTurn[] {
   const maxMessages = limits.maxMessages ?? DEFAULT_CONTEXT_MAX_MESSAGES;
   const maxChars = limits.maxChars ?? DEFAULT_CONTEXT_MAX_CHARS;
   if (maxMessages <= 0 || maxChars <= 0) return [];
 
-  const merged = merge(tasks.flatMap(answered));
-  return bound(merged, maxMessages, maxChars);
+  const exchanges = tasks
+    .map((entry): Exchange => ({
+      askedAt: entry.askedAt,
+      spokeAt: spokeAt(entry.task),
+      ...split(answered(entry.task)),
+    }))
+    .filter((exchange) => exchange.question.length > 0 || exchange.answer.length > 0);
+
+  return bound(merge(interleave(exchanges)), maxMessages, maxChars);
+}
+
+/** One task of the conversation: when it was asked, when it last spoke, and what it said. */
+interface Exchange {
+  askedAt: number;
+  /** Undefined when the task's timestamp cannot be read. */
+  spokeAt: number | undefined;
+  /** The leading user turns: what was asked. */
+  question: HistoryTurn[];
+  /** Everything after them: the answer, and any further turns of the task. */
+  answer: HistoryTurn[];
 }
 
 /**
@@ -71,6 +97,73 @@ function answered(task: Task): HistoryTurn[] {
   while (turns.at(-1)?.role === "user") turns.pop();
 
   return turns;
+}
+
+/** A task's turns as what it asked - the leading user turns - and the rest. */
+function split(turns: readonly HistoryTurn[]): { question: HistoryTurn[]; answer: HistoryTurn[] } {
+  let asked = 0;
+  while (asked < turns.length && turns[asked]?.role === "user") asked++;
+
+  return { question: turns.slice(0, asked), answer: turns.slice(asked) };
+}
+
+/**
+ * The exchanges as one conversation: each question after the answers its
+ * asker had seen, each answer after its question, and nothing more implied.
+ *
+ * A context is a conversation, not a lock, and A2A gives every message its own
+ * task: two `message/send` calls on one context may be in flight at once, and
+ * neither asker saw the other's answer. Laid out one after the other they read
+ * as a chain, and the model resolves the second question against the first
+ * answer - "and the other one?" against something nobody had read when it was
+ * asked.
+ *
+ * What an asker had seen is what had been answered when they asked, and a task
+ * records both moments: when it was asked, which the store keeps, and when it
+ * last spoke, which its status does. So the exchanges are taken in the order
+ * they were asked, and before each question come the answers that had landed
+ * strictly before it, in the order they landed; an answer nobody had seen yet
+ * waits for the first question whose asker had, or for the end. A conversation that
+ * answers in the order it was asked comes through untouched; two questions in
+ * flight at once come out as the branch they were - both questions, then both
+ * answers; and a reply to one of them, asked after its answer while the other
+ * was still open, stays a reply to it. The rule this replaces grouped by
+ * "answered before something asked earlier", which cannot see that last case:
+ * it folded the reply into the open exchange along with the answer it replied
+ * to, and replayed that answer after the reply.
+ */
+function interleave(exchanges: readonly Exchange[]): HistoryTurn[] {
+  const out: HistoryTurn[] = [];
+  // Asked, with an answer not replayed yet.
+  let open: Exchange[] = [];
+
+  const replay = (landedBy: (spokeAt: number | undefined) => boolean): void => {
+    const landed = open.filter((exchange) => landedBy(exchange.spokeAt));
+    open = open.filter((exchange) => !landedBy(exchange.spokeAt));
+    landed.sort((a, b) => (a.spokeAt ?? Number.MAX_VALUE) - (b.spokeAt ?? Number.MAX_VALUE));
+    for (const exchange of landed) out.push(...exchange.answer);
+  };
+
+  for (const exchange of [...exchanges].sort((a, b) => a.askedAt - b.askedAt)) {
+    // Strictly before. Both moments are millisecond clocks, so an answer
+    // stamped in the same millisecond as a question may have landed after it
+    // was asked: equal stamps prove nothing, and of the two ways to read them
+    // wrong, telling the model an asker had seen an answer they had not is
+    // the one this exists to avoid. A tie is read as not seen.
+    replay((spokeAt) => spokeAt !== undefined && spokeAt < exchange.askedAt);
+    out.push(...exchange.question);
+    open.push(exchange);
+  }
+  replay(() => true);
+
+  return out;
+}
+
+/** When a task last said something, or undefined when it cannot say. */
+function spokeAt(task: Task): number | undefined {
+  const at = Date.parse(task.status.timestamp);
+
+  return Number.isNaN(at) ? undefined : at;
 }
 
 function toTurn(message: Message): HistoryTurn[] {
