@@ -94,8 +94,14 @@ Coverage floors are enforced (`vitest.config.ts`: 85% lines/statements/functions
 75% branches).
 
 CI (`.github/workflows/ci.yml`) runs typecheck → lint → format check → tests
-with coverage → build on Node 22 and 24, `npm audit --audit-level=high`, and
-builds the Docker image and smoke-tests that it boots (`/readyz`).
+with coverage → build on Node 22 and 24, and builds the Docker image and
+smoke-tests that it boots (`/readyz`). A second workflow
+(`.github/workflows/audit.yml`) runs `npm audit --audit-level=high` against the
+lockfile on every push and pull request and once a week on a schedule: an
+advisory published against a version the lockfile already pins arrives without
+a commit, and only a scheduled run turns red for it. GitHub switches scheduled
+workflows off after 60 days without a commit and emails the owner; the Actions
+tab turns it back on.
 
 ---
 
