@@ -1,0 +1,39 @@
+name: Dependency audit
+
+# Known advisories against what the lockfile pins. Runs with every push and
+# pull request like the rest of CI, and once a week on its own: an advisory
+# published against a version the lockfile already pins arrives without a
+# commit, and only a scheduled run turns red for it.
+#
+# GitHub switches scheduled workflows off in a repository with no commit for
+# 60 days and emails the owner; the Actions tab turns it back on.
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  schedule:
+    - cron: "17 6 * * 1" # Mondays, 06:17 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: audit-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  npm:
+    name: npm audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      # Fails on high and critical advisories against the lockfile; moderate
+      # ones are reported in the log only.
+      - name: npm audit
+        run: npm audit --audit-level=high

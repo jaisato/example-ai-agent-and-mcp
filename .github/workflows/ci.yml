@@ -50,20 +50,8 @@ jobs:
       - name: Build
         run: npm run build
 
-  audit:
-    name: Dependency audit
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-
-      # Fails on high and critical advisories against the lockfile; moderate
-      # ones are reported in the log only.
-      - name: npm audit
-        run: npm audit --audit-level=high
+  # The dependency audit (npm audit) lives in audit.yml: it runs on every push
+  # like this workflow, and once a week on a schedule as well.
 
   docker:
     name: Docker image
