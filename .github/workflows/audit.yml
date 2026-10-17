@@ -9,10 +9,10 @@ name: Dependency audit
 # 60 days and emails the owner; the Actions tab turns it back on.
 on:
   push:
-    branches: ["**"]
+    branches: [master]
   pull_request:
   schedule:
-    - cron: "17 6 * * 1" # Mondays, 06:17 UTC
+    - cron: "17 6 1 * *" # día 1 de cada mes, 06:17 UTC
   workflow_dispatch:
 
 permissions:
