@@ -1,9 +1,10 @@
 name: Dependency audit
 
 # Known advisories against what the lockfile pins. Runs with every push and
-# pull request like the rest of CI, and once a week on its own: an advisory
-# published against a version the lockfile already pins arrives without a
-# commit, and only a scheduled run turns red for it.
+# pull request like the rest of CI, and once a month on its own (monthly to
+# save Actions minutes): an advisory published against a version the lockfile
+# already pins arrives without a commit, and only a scheduled run turns red for
+# it.
 #
 # GitHub switches scheduled workflows off in a repository with no commit for
 # 60 days and emails the owner; the Actions tab turns it back on.
@@ -27,9 +28,11 @@ jobs:
     name: npm audit
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "22"
 

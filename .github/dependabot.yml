@@ -1,0 +1,16 @@
+# Keeps the commit SHAs the workflows pin their actions to up to date
+# (Dependabot rewrites the SHA and the version comment together). npm security
+# updates still arrive through the repository's Dependabot security alerts.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+      time: "06:00"
+      timezone: Europe/Madrid
+    commit-message:
+      prefix: "ci"
+    groups:
+      github-actions:
+        patterns: ["*"]
