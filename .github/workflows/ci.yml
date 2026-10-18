@@ -24,10 +24,12 @@ jobs:
         # Node 20 is end-of-life; the image and `engines.node` target 22.
         node: ["22", "24"]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: ${{ matrix.node }}
           cache: npm
@@ -51,13 +53,15 @@ jobs:
         run: npm run build
 
   # The dependency audit (npm audit) lives in audit.yml: it runs on every push
-  # like this workflow, and once a week on a schedule as well.
+  # like this workflow, and once a month on a schedule as well.
 
   docker:
     name: Docker image
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Build the image
         run: docker build --tag example-ai-agent-a2a-mcp:ci .

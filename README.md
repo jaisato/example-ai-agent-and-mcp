@@ -97,7 +97,7 @@ CI (`.github/workflows/ci.yml`) runs typecheck → lint → format check → tes
 with coverage → build on Node 22 and 24, and builds the Docker image and
 smoke-tests that it boots (`/readyz`). A second workflow
 (`.github/workflows/audit.yml`) runs `npm audit --audit-level=high` against the
-lockfile on every push and pull request and once a week on a schedule: an
+lockfile on every push and pull request and once a month on a schedule: an
 advisory published against a version the lockfile already pins arrives without
 a commit, and only a scheduled run turns red for it. GitHub switches scheduled
 workflows off after 60 days without a commit and emails the owner; the Actions
