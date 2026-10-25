@@ -17,7 +17,7 @@ const textPart = z.object({
 
 const dataPart = z.object({
   kind: z.literal("data"),
-  data: z.record(z.unknown()),
+  data: z.record(z.string(), z.unknown()),
 });
 
 const part = z.discriminatedUnion("kind", [textPart, dataPart]);
