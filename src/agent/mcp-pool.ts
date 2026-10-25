@@ -61,7 +61,7 @@ const serverConfig = z.object({
    * should have it; the allowlist exists to stop everything else leaking by
    * default, not to overrule that.
    */
-  env: z.record(z.string()).optional(),
+  env: z.record(z.string(), z.string()).optional(),
 });
 
 const serversConfig = z

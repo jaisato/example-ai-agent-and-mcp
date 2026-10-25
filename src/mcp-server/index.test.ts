@@ -255,7 +255,7 @@ describe("kb_get, kb_update and kb_delete", () => {
     // The schema now carries the store's own cap, so the caller is told which
     // field is too long and by how much, rather than being handed a store
     // failure after the call was already accepted.
-    expect(res.text).toMatch(/at most 50 character/);
+    expect(res.text).toMatch(/50 character/);
     expect(kb.get(note.id)?.body).toBe("body");
   });
 
