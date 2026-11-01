@@ -1,7 +1,7 @@
 import "dotenv/config";
 import { randomUUID } from "node:crypto";
 import { argv } from "node:process";
-import { numberEnv } from "../shared/env.js";
+import { durationEnv } from "../shared/env.js";
 import { isDirectRun } from "../shared/main.js";
 import { parseSseEvents } from "../shared/sse.js";
 import type {
@@ -114,14 +114,14 @@ export async function runClient(rawArgs: string[], io: Partial<ClientIo> = {}): 
     return 2;
   }
 
-  const timeoutMs = numberEnv(env.A2A_CLIENT_TIMEOUT_MS, 30000);
+  const timeoutMs = durationEnv(env.A2A_CLIENT_TIMEOUT_MS, 30000);
   // A stream lives as long as the run behind it, and a run may legitimately
   // take minutes: the agent's own executor deadline defaults to 300 s. The
   // request timeout was being applied to the whole response body, so a
   // perfectly healthy stream was cut off at 30 s and the answer thrown away.
   // This budget outlives the agent's deadline on purpose - better to be told
   // the run timed out than to hang up on it and never know.
-  const streamTimeoutMs = numberEnv(env.A2A_CLIENT_STREAM_TIMEOUT_MS, 330_000);
+  const streamTimeoutMs = durationEnv(env.A2A_CLIENT_STREAM_TIMEOUT_MS, 330_000);
 
   try {
     const card = await fetchAgentCard(fetchFn, args.agent, timeoutMs);
