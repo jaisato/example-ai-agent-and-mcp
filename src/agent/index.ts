@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import { dirname, resolve } from "node:path";
 import type { Express } from "express";
 import { createLogger, type Logger } from "../shared/logger.js";
-import { numberEnv, trustProxyEnv } from "../shared/env.js";
+import { durationEnv, numberEnv, portEnv, trustProxyEnv } from "../shared/env.js";
 import { isDirectRun } from "../shared/main.js";
 import { buildAgentCard } from "./agent-card.js";
 import {
@@ -70,7 +70,7 @@ export async function startAgent(deps: AgentDeps = {}): Promise<RunningAgent> {
   const apiKey = env.ANTHROPIC_API_KEY;
   if (!apiKey) throw new ConfigError("ANTHROPIC_API_KEY is required (copy .env.example to .env)");
 
-  const port = numberEnv(env.A2A_PORT, 4000);
+  const port = portEnv(env.A2A_PORT, 4000);
   const publicUrl = env.A2A_PUBLIC_URL || `http://localhost:${port}`;
   const model = env.ANTHROPIC_MODEL || "claude-sonnet-5";
 
@@ -91,9 +91,9 @@ export async function startAgent(deps: AgentDeps = {}): Promise<RunningAgent> {
       maxToolTurns: numberEnv(env.A2A_MAX_TOOL_TURNS, DEFAULT_MAX_TOOL_TURNS),
       // Every upstream call is bounded: per-attempt timeout and retry count on
       // the model client, and a wall-clock deadline for the whole run (0 = off).
-      requestTimeoutMs: numberEnv(env.ANTHROPIC_TIMEOUT_MS, DEFAULT_REQUEST_TIMEOUT_MS),
+      requestTimeoutMs: durationEnv(env.ANTHROPIC_TIMEOUT_MS, DEFAULT_REQUEST_TIMEOUT_MS),
       maxRetries: numberEnv(env.ANTHROPIC_MAX_RETRIES, DEFAULT_MAX_RETRIES, 0),
-      runTimeoutMs: numberEnv(env.A2A_EXECUTOR_TIMEOUT_MS, DEFAULT_RUN_TIMEOUT_MS, 0),
+      runTimeoutMs: durationEnv(env.A2A_EXECUTOR_TIMEOUT_MS, DEFAULT_RUN_TIMEOUT_MS, 0),
     });
     tasks = deps.tasks ?? (await createTaskStore(env));
     const security = securityFromEnv(env);
@@ -107,7 +107,7 @@ export async function startAgent(deps: AgentDeps = {}): Promise<RunningAgent> {
       security,
       // Keep-alive comments hold a `message/stream` connection open through
       // proxies that drop idle sockets while the model is still thinking.
-      streaming: { keepAliveMs: numberEnv(env.A2A_STREAM_KEEPALIVE_MS, DEFAULT_KEEP_ALIVE_MS) },
+      streaming: { keepAliveMs: durationEnv(env.A2A_STREAM_KEEPALIVE_MS, DEFAULT_KEEP_ALIVE_MS) },
       // How much of a conversation a follow-up message replays to the model.
       // `0` on either bound answers every message on its own.
       context: {
@@ -140,7 +140,7 @@ export async function startAgent(deps: AgentDeps = {}): Promise<RunningAgent> {
       mcp,
       tasks,
       logger,
-      timeoutMs: numberEnv(env.A2A_SHUTDOWN_TIMEOUT_MS, DEFAULT_SHUTDOWN_TIMEOUT_MS),
+      timeoutMs: durationEnv(env.A2A_SHUTDOWN_TIMEOUT_MS, DEFAULT_SHUTDOWN_TIMEOUT_MS),
       exit,
     });
     const signals = deps.signals ?? process;
@@ -316,7 +316,7 @@ export function securityFromEnv(env: NodeJS.ProcessEnv): SecurityOptions {
   const rateLimit = numberEnv(env.A2A_RATE_LIMIT, 0, 0);
   if (rateLimit > 0) {
     sec.rateLimit = {
-      windowMs: numberEnv(env.A2A_RATE_LIMIT_WINDOW_MS, 60_000),
+      windowMs: durationEnv(env.A2A_RATE_LIMIT_WINDOW_MS, 60_000),
       limit: rateLimit,
     };
   }

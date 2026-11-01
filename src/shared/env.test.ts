@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { numberEnv, trustProxyEnv } from "./env.js";
+import { durationEnv, MAX_TIMER_MS, numberEnv, portEnv, trustProxyEnv } from "./env.js";
 
 describe("trustProxyEnv", () => {
   it("leaves the Express default alone when unset or blank", () => {
@@ -48,5 +48,38 @@ describe("numberEnv", () => {
     expect(numberEnv("0", 0, 0)).toBe(0);
     expect(numberEnv("5", 0, 0)).toBe(5);
     expect(numberEnv("-1", 0, 0)).toBe(0);
+  });
+});
+
+describe("durationEnv", () => {
+  it("parses like numberEnv inside the timer range", () => {
+    expect(durationEnv("60000", 30000)).toBe(60000);
+    expect(durationEnv(undefined, 30000)).toBe(30000);
+    expect(durationEnv("abc", 30000)).toBe(30000);
+    expect(durationEnv("0", 30000, 0)).toBe(0);
+  });
+
+  it("clamps a delay a Node timer would turn into 1 ms", () => {
+    expect(durationEnv("3000000000", 30000)).toBe(MAX_TIMER_MS);
+    expect(durationEnv("1e12", 30000, 0)).toBe(MAX_TIMER_MS);
+  });
+
+  it("rounds to whole milliseconds", () => {
+    expect(durationEnv("1500.6", 30000)).toBe(1501);
+  });
+});
+
+describe("portEnv", () => {
+  it("accepts a whole number in the TCP range", () => {
+    expect(portEnv("8080", 4000)).toBe(8080);
+    expect(portEnv("65535", 4000)).toBe(65535);
+    expect(portEnv(undefined, 4000)).toBe(4000);
+  });
+
+  it("falls back on a port listen() would refuse", () => {
+    expect(portEnv("4000.5", 4000)).toBe(4000);
+    expect(portEnv("70000", 4000)).toBe(4000);
+    expect(portEnv("0", 4000)).toBe(4000);
+    expect(portEnv("-1", 4000)).toBe(4000);
   });
 });
