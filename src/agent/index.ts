@@ -33,6 +33,15 @@ import { InMemoryTaskStore, type TaskStore, type TaskStoreOptions } from "./task
 /** How long a shutdown may take before the process gives up waiting and exits 1. */
 export const DEFAULT_SHUTDOWN_TIMEOUT_MS = 10_000;
 
+/**
+ * The model asked for when ANTHROPIC_MODEL is unset: the current Sonnet. The
+ * executor sends nothing it rejects - no `thinking: {type: "disabled"}`, no
+ * forced `tool_choice` (the final answer uses "none"), no sampling parameters -
+ * and handles the `refusal` stop reason, so moving up from claude-sonnet-5 at
+ * the same price needed no change in the loop.
+ */
+export const DEFAULT_MODEL = "claude-sonnet-5-5";
+
 /** A missing or unusable configuration value; the entrypoint prints it and exits 1. */
 export class ConfigError extends Error {}
 
@@ -72,7 +81,7 @@ export async function startAgent(deps: AgentDeps = {}): Promise<RunningAgent> {
 
   const port = portEnv(env.A2A_PORT, 4000);
   const publicUrl = env.A2A_PUBLIC_URL || `http://localhost:${port}`;
-  const model = env.ANTHROPIC_MODEL || "claude-sonnet-5";
+  const model = env.ANTHROPIC_MODEL || DEFAULT_MODEL;
 
   const mcp = deps.mcp ?? toolPool(env, logger);
   // Outside the try so the catch can close it: the SQLite backend holds a file

@@ -109,7 +109,7 @@ describe("startAgent", () => {
     expect(mcp.start).toHaveBeenCalledOnce();
     expect(logger.info).toHaveBeenCalledWith({ tools: ["kb_search"] }, "MCP tools loaded");
     expect(logger.info).toHaveBeenCalledWith(
-      expect.objectContaining({ publicUrl: "http://localhost:4000", model: "claude-sonnet-5" }),
+      expect.objectContaining({ publicUrl: "http://localhost:4000", model: "claude-sonnet-5-5" }),
       "A2A agent listening",
     );
 
