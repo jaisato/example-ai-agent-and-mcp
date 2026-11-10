@@ -23,7 +23,7 @@
     "clean": "rm -rf dist"
   },
   "dependencies": {
-    "@anthropic-ai/sdk": "^0.125.0",
+    "@anthropic-ai/sdk": "^0.137.0",
     "@modelcontextprotocol/sdk": "^1.32.2",
     "better-sqlite3": "^13.0.3",
     "cors": "^2.8.6",
@@ -53,7 +53,10 @@
   },
   "overrides": {
     "esbuild": "^0.28.2",
-    "qs": "^6.16.0"
+    "qs": "^6.16.0",
+    "@typescript-eslint/typescript-estree": {
+      "minimatch": "^11.0.5"
+    }
   },
   "//": [
     "overrides.esbuild: tsx (and vitest, via vite) declare esbuild ranges that still",
@@ -65,6 +68,12 @@
     "release of two advisories (array-limit bypass, isBuffer DoS) fixed in 6.16.0, which",
     "no express 4 release requires yet. The query parser is what every request goes",
     "through, so the patched line is forced for every dependant. Remove it once",
-    "`npm ls qs` shows express and body-parser requiring 6.16 on their own."
+    "`npm ls qs` shows express and body-parser requiring 6.16 on their own.",
+    "overrides.@typescript-eslint/typescript-estree.minimatch: typescript-estree 8.72 asks for",
+    "minimatch ^10.2.2, and every 10.x release is inside GHSA-g3hv-75wg-m249 (globparts",
+    "amplification DoS, fixed in 11.0.1 with no 10.x backport). It is lint-time only and",
+    "the one call it makes, minimatch(path, pattern, { dot: true }), is unchanged in 11.",
+    "The override is scoped to that package so eslint's own minimatch 3 is left alone.",
+    "Remove it once typescript-estree requires minimatch 11 itself."
   ]
 }
