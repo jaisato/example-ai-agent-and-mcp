@@ -1,5 +1,12 @@
 import { describe, it, expect, vi } from "vitest";
-import { isValidHttpUrl, parseArgs, runClient, sameOrigin, UsageError } from "./index.js";
+import {
+  isValidHttpUrl,
+  parseArgs,
+  printable,
+  runClient,
+  sameOrigin,
+  UsageError,
+} from "./index.js";
 import type { AgentCard, Task } from "../shared/types.js";
 
 const noEnv: NodeJS.ProcessEnv = {};
@@ -88,6 +95,13 @@ describe("sameOrigin", () => {
   });
 });
 
+describe("printable", () => {
+  it("drops C0, DEL and C1 control characters but keeps newlines, tabs and any letter", () => {
+    expect(printable("a\u001b[2Jb\u0007c\rd\u007fe\u009b31mf")).toBe("a[2Jbcde31mf");
+    expect(printable("línea 1\n\tñandú 🦤")).toBe("línea 1\n\tñandú 🦤");
+  });
+});
+
 describe("runClient", () => {
   const AGENT = "http://localhost:4000";
 
@@ -167,6 +181,23 @@ describe("runClient", () => {
     expect(calls[1]?.url).toBe(`${AGENT}/`);
     const body = JSON.parse(calls[1]?.init?.body as string) as { method: string };
     expect(body.method).toBe("message/send");
+  });
+
+  it("does not pass terminal escape sequences from the card or the answer through", async () => {
+    // Whoever serves the card picks its name, and an answer can quote a note
+    // anyone wrote. Printed raw, an ESC there retitled the window, cleared the
+    // screen or moved the cursor up to rewrite what was already shown.
+    const { fetchFn } = fakeFetch({
+      card: { name: "Agent\u001b]0;pwned\u0007", version: "1\u001b[1A\u001b[2K" },
+      rpcBody: { jsonrpc: "2.0", id: "1", result: completedTask("the\u001b[2J answer\u009b") },
+    });
+    const { deps, out, err } = io(fetchFn);
+
+    expect(await runClient(["hello"], deps)).toBe(0);
+
+    expect(out).toEqual(["the[2J answer"]);
+    expect(err[0]).toBe(`→ Agent]0;pwned v1[1A[2K @ ${AGENT}`);
+    expect([...out, ...err].join("")).not.toMatch(/(?![\n\t])\p{Cc}/u);
   });
 
   it("sends the bearer token when the card's url shares the agent's origin", async () => {
@@ -471,6 +502,24 @@ describe("runClient --stream", () => {
     expect(chunks.join("")).toBe("Hello\n");
     expect(out).toEqual([]);
     expect(err.at(-1)).toMatch(/task task-9 state=completed/);
+  });
+
+  it("strips terminal escape sequences from streamed deltas and status messages", async () => {
+    const { fetchFn } = streamingFetch(
+      sseBody(
+        ok(task),
+        ok(statusEvent("working", false, "Calling\u001b[1A\u001b[2K tool")),
+        ok(chunkEvent("Hel\u001b]52;c;cHduZWQ=\u0007", false)),
+        ok(chunkEvent("lo\r", true)),
+        ok(statusEvent("completed", true)),
+      ),
+    );
+    const { deps, err, chunks } = streamIo(fetchFn);
+
+    expect(await runClient(["--stream", "hi"], deps)).toBe(0);
+
+    expect(chunks.join("")).toBe("Hel]52;c;cHduZWQ=lo\n");
+    expect(err).toContain("[Calling[1A[2K tool]");
   });
 
   it("prints the complete artifact when it differs from what was streamed", async () => {
