@@ -208,6 +208,11 @@ export function buildServer({
   const contextFor = (scope: RequestScope): RpcContext => ({ ...shared, ...scope });
 
   const app = express();
+  // Express adds "X-Powered-By: Express" to every response - the 401s, 429s and
+  // 404s of anyone probing the endpoint included - which tells them which
+  // framework, and so which advisories, to try. The Express security best
+  // practices start by turning it off.
+  app.disable("x-powered-by");
   if (sec.trustProxy !== undefined) app.set("trust proxy", sec.trustProxy);
   if (sec.allowedOrigins && sec.allowedOrigins.length > 0) {
     app.use(cors({ origin: sec.allowedOrigins }));

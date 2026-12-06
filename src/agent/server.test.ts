@@ -207,6 +207,19 @@ describe("discovery + health", () => {
     expect((await request(app).get("/readyz")).status).toBe(200);
   });
 
+  it("does not announce the framework, not even to an unauthenticated caller", async () => {
+    const { app } = makeApp({ security: { authToken: "s3cret" } });
+    const responses = [
+      await request(app).get("/.well-known/agent.json"),
+      await request(app).get("/healthz"),
+      await request(app).post("/").send({ jsonrpc: "2.0", id: 1, method: "tasks/get" }),
+      await request(app).get("/no-such-path"),
+    ];
+
+    expect(responses.map((res) => res.status)).toEqual([200, 200, 401, 404]);
+    for (const res of responses) expect(res.headers["x-powered-by"]).toBeUndefined();
+  });
+
   it("reports per-server detail, ready or not", async () => {
     // With several tool servers, "not ready" alone leaves an operator guessing
     // which one to look at.
