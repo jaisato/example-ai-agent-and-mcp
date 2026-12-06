@@ -92,9 +92,12 @@ export interface ClientIo {
 /** Runs the CLI once and returns its exit code. */
 export async function runClient(rawArgs: string[], io: Partial<ClientIo> = {}): Promise<number> {
   const fetchFn = io.fetch ?? fetch;
-  const stdout = io.stdout ?? ((line: string) => console.log(line));
-  const write = io.write ?? ((chunk: string) => void process.stdout.write(chunk));
-  const stderr = io.stderr ?? ((line: string) => console.error(line));
+  // Nearly everything printed comes from the agent - the card's name, version
+  // and url, the answer, the streamed deltas, status and error messages - so
+  // every sink drops the control characters a terminal would act on.
+  const stdout = printing(io.stdout ?? ((line: string) => console.log(line)));
+  const write = printing(io.write ?? ((chunk: string) => void process.stdout.write(chunk)));
+  const stderr = printing(io.stderr ?? ((line: string) => console.error(line)));
   const env = io.env ?? process.env;
 
   let args: CliArgs;
@@ -347,6 +350,29 @@ function isTruncatedArtifact(artifact: Artifact): boolean {
 
 export function sameOrigin(a: URL | string, b: URL | string): boolean {
   return new URL(a).origin === new URL(b).origin;
+}
+
+/** Control characters (C0, DEL and C1) other than newline and tab. */
+const CONTROL_CHARACTERS = /(?![\n\t])\p{Cc}/gu;
+
+/**
+ * `text` without the control characters a terminal would act on.
+ *
+ * What this CLI prints comes from the agent, and the agent is not necessarily
+ * trusted: whoever serves the card chooses its name, version and url (the same
+ * reason the token stays on the --agent origin), and an answer can quote a
+ * note anyone wrote. Printed as they came, an ESC or a C1 CSI in any of them is
+ * a terminal escape sequence: it can move the cursor and overwrite or erase
+ * lines already shown - the warning that the token was withheld among them -
+ * retitle the window, or, where the terminal allows OSC 52, write to the
+ * clipboard. A carriage return can overwrite a line the same way.
+ */
+export function printable(text: string): string {
+  return text.replace(CONTROL_CHARACTERS, "");
+}
+
+function printing(sink: (text: string) => void): (text: string) => void {
+  return (text) => sink(printable(text));
 }
 
 export function isValidHttpUrl(value: string): boolean {

@@ -17,10 +17,11 @@
  *   - kb://notes/{id} : one note, listable and readable, so an answer can cite
  *     the note it came from by URI instead of pasting its text
  */
-import "dotenv/config";
+import { join } from "node:path";
 import { McpServer, ResourceTemplate } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
+import { config as loadDotenv } from "dotenv";
 import { z } from "zod";
 import { numberEnv } from "../shared/env.js";
 import { isDirectRun } from "../shared/main.js";
@@ -377,7 +378,50 @@ function failure(err: unknown) {
   return toolError("The knowledge base could not be written.");
 }
 
+/** The variables this server reads, and the only ones it takes from a `.env` file. */
+export const KB_ENV_VARIABLES = [
+  "MCP_KB_PATH",
+  "MCP_KB_MAX_NOTES",
+  "MCP_KB_MAX_NOTE_CHARS",
+] as const;
+
+/**
+ * The environment main() runs on by default: the process's own, plus - for
+ * each of KB_ENV_VARIABLES it does not set - the value `.env` gives. Nothing
+ * else from the file.
+ *
+ * This was `import "dotenv/config"`, which copies the whole file into
+ * process.env. The agent spawns this server with an environment cut down to an
+ * allowlist (childEnv() in agent/mcp-client.ts) so the child never holds the
+ * agent's credentials, but the child inherits the agent's working directory -
+ * the project root, where the quick start puts `.env` - and the import read
+ * ANTHROPIC_API_KEY and A2A_AUTH_TOKEN straight back into it. Run on its own
+ * (`npm run mcp`), the server still finds its MCP_KB_* settings there.
+ */
+export function kbEnv(
+  env: NodeJS.ProcessEnv,
+  dotenvFile: Record<string, string> = readDotenvFile(),
+): NodeJS.ProcessEnv {
+  const out: NodeJS.ProcessEnv = { ...env };
+  for (const key of KB_ENV_VARIABLES) {
+    const value = dotenvFile[key];
+    if (out[key] === undefined && value !== undefined) out[key] = value;
+  }
+  return out;
+}
+
+/**
+ * `<dir>/.env`, parsed into an object of its own and never into process.env.
+ * No file is no settings.
+ */
+export function readDotenvFile(dir: string = process.cwd()): Record<string, string> {
+  const parsed: Record<string, string> = {};
+  loadDotenv({ path: join(dir, ".env"), processEnv: parsed, quiet: true });
+  return parsed;
+}
+
 export interface McpServerDeps {
+  /** Defaults to kbEnv(process.env). */
   env?: NodeJS.ProcessEnv;
   /** Defaults to stdio; tests connect an in-memory transport instead. */
   createTransport?: () => Transport;
@@ -387,7 +431,7 @@ export interface McpServerDeps {
 
 /** Opens the knowledge base named by the environment and serves it over MCP. */
 export async function main(deps: McpServerDeps = {}): Promise<McpServer> {
-  const env = deps.env ?? process.env;
+  const env = deps.env ?? kbEnv(process.env);
   const diagnostic =
     deps.diagnostic ??
     ((line: string) => {
