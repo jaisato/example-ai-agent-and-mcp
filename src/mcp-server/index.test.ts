@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { randomUUID } from "node:crypto";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -8,11 +9,13 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import {
   createKbServer,
   DEFAULT_LIST_PAGE,
+  kbEnv,
   main,
   MAX_LIST_PAGE,
   MAX_LISTED_RESOURCES,
   MAX_LISTED_TEXT,
   noteUri,
+  readDotenvFile,
 } from "./index.js";
 import { DEFAULT_MAX_NOTE_CHARS, KnowledgeBase, MAX_NOTE_ID_CHARS } from "./store.js";
 import { collectText } from "../agent/mcp-client.js";
@@ -518,5 +521,47 @@ describe("main", () => {
       main({ env: {}, createTransport: () => serverTransport, diagnostic }),
     ).resolves.toBeDefined();
     expect(diagnostic).toHaveBeenCalledWith("[kb-mcp-server] ready on stdio");
+  });
+});
+
+describe("kbEnv", () => {
+  it("takes only the server's own settings from .env, never the agent's credentials", () => {
+    const env = kbEnv(
+      { PATH: "/usr/bin" },
+      {
+        MCP_KB_PATH: "./data/kb.json",
+        MCP_KB_MAX_NOTES: "50",
+        MCP_KB_MAX_NOTE_CHARS: "1000",
+        ANTHROPIC_API_KEY: "sk-ant-from-dotenv",
+        A2A_AUTH_TOKEN: "token-from-dotenv",
+      },
+    );
+
+    expect(env).toEqual({
+      PATH: "/usr/bin",
+      MCP_KB_PATH: "./data/kb.json",
+      MCP_KB_MAX_NOTES: "50",
+      MCP_KB_MAX_NOTE_CHARS: "1000",
+    });
+  });
+
+  it("lets the environment the process was given win over .env", () => {
+    const env = kbEnv({ MCP_KB_PATH: "/app/data/kb.json" }, { MCP_KB_PATH: "./elsewhere.json" });
+
+    expect(env.MCP_KB_PATH).toBe("/app/data/kb.json");
+  });
+});
+
+describe("readDotenvFile", () => {
+  it("parses .env into an object of its own and leaves process.env alone", async () => {
+    const secret = `KB_TEST_SECRET_${randomUUID().replaceAll("-", "")}`;
+    await writeFile(join(dir, ".env"), `MCP_KB_PATH=./kb.json\n${secret}=sk-ant-test\n`, "utf8");
+
+    expect(readDotenvFile(dir)).toEqual({ MCP_KB_PATH: "./kb.json", [secret]: "sk-ant-test" });
+    expect(process.env[secret]).toBeUndefined();
+  });
+
+  it("treats a missing .env as no settings", () => {
+    expect(readDotenvFile(dir)).toEqual({});
   });
 });

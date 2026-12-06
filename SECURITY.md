@@ -23,7 +23,9 @@ acknowledge reports within a few business days.
   whatever a user typed, are logged at `debug` only.
 - The MCP server runs as a child process over stdio; it does not open a network
   port of its own, and it receives only the environment variables it needs
-  (an allow-list), not the agent's credentials.
+  (an allow-list), not the agent's credentials. It shares the agent's working
+  directory, so from a `.env` file there it takes only its own `MCP_KB_*`
+  settings.
 - The CLI client sends its bearer token only to the origin named by `--agent`,
   never to an Agent Card `url` pointing somewhere else.
 - Authentication and rate limiting run before request bodies are parsed; body
